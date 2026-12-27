@@ -46,6 +46,28 @@ internal fun spriteRenderScale(destWidthPx: Float, cap: Float): Float {
 }
 
 /**
+ * Gabungan dua rect translucent berurutan (dim cuaca lalu tint
+ * waktu) jd satu warna ARGB yg hasil composite-nya sama persis.
+ * Sejak 1.4 ladang diraster software (HW acceleration mati di
+ * manifest, outline putih jalur HWUI/OpenGL Mi 9T), tiap pass
+ * full-screen itu kerja CPU beneran, jd pass redundan dibuang.
+ * Warna masuk format 0xAARRGGBB hasil rgba()/Color.argb.
+ */
+internal fun compositeOverlay(bottom: Int, top: Int): Int {
+    val aB = (bottom ushr 24) / 255f
+    val aT = (top ushr 24) / 255f
+    val aOut = aT + aB * (1f - aT)
+    if (aOut <= 0f) return 0
+    fun channel(shift: Int): Int {
+        val cB = (bottom ushr shift) and 0xFF
+        val cT = (top ushr shift) and 0xFF
+        return ((cT * aT + cB * aB * (1f - aT)) / aOut).roundToInt().coerceIn(0, 255)
+    }
+    return ((aOut * 255f).roundToInt().coerceIn(0, 255) shl 24) or
+        (channel(16) shl 16) or (channel(8) shl 8) or channel(0)
+}
+
+/**
  * Ladang Hewan native: port setia dr Space ladang-hewan (ALL PASS
  * di device). Koordinat kerja = dp (px CSS di Space), canvas
  * diskala density pas gambar. Hewan dirender mesin asli Pitterpat
@@ -74,6 +96,38 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
     // tepi outline ga aliasing/pucat pas downscale di GPU.
     private val spritePaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val rnd = Random.Default
+
+    // Gradient radial gede (bayangan awan, kabut, petak salju)
+    // di-pre-render sekali jd bitmap, digambar diskala: di raster
+    // software, shader gradient dievaluasi CPU per pixel di area
+    // seluas itu mahal, bitmap blend jauh lbh murah. Alpha puncak
+    // dibakar di bitmap, bobot cuaca/musim lewat paint.alpha.
+    private val gradientPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+
+    private fun radialBitmap(r: Int, g: Int, b: Int, peakAlpha: Float): Bitmap {
+        val size = 256
+        val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val c = Canvas(bmp)
+        val p = Paint(Paint.ANTI_ALIAS_FLAG)
+        p.shader = RadialGradient(
+            size / 2f, size / 2f, size / 2f,
+            rgba(r, g, b, peakAlpha), rgba(r, g, b, 0f), Shader.TileMode.CLAMP
+        )
+        c.drawCircle(size / 2f, size / 2f, size / 2f, p)
+        return bmp
+    }
+
+    private val cloudBitmap by lazy { radialBitmap(70, 105, 95, 0.15f) }
+    private val fogBitmap by lazy { radialBitmap(244, 248, 246, 0.30f) }
+    private val snowBitmap by lazy { radialBitmap(255, 255, 255, 0.5f) }
+
+    /** Gambar [bmp] sbg ellipse pusat ([cx],[cy]) radius ([rx],[ry]). */
+    private fun drawRadial(c: Canvas, bmp: Bitmap, cx: Float, cy: Float,
+                           rx: Float, ry: Float, alpha: Float) {
+        gradientPaint.alpha = (alpha.coerceIn(0f, 1f) * 255).roundToInt()
+        c.drawBitmap(bmp, null, RectF(cx - rx, cy - ry, cx + rx, cy + ry), gradientPaint)
+        gradientPaint.alpha = 255
+    }
 
     private fun depthT(y: Float) =
         max(0f, min(1f, (y - fieldTop) / max(1f, fieldBottom - fieldTop)))
@@ -619,16 +673,8 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
                 val hx = hash(i * 5.9f + 11f); val hy = hash(i * 9.3f + 5f)
                 val x = hx * W; val y = hy.pow(1.15f) * H
                 val rx = (26f + hx * 60f) * (0.4f + y / H)
-                val g = RadialGradient(
-                    x, y, rx, rgba(255, 255, 255, 0.5f * winter),
-                    rgba(255, 255, 255, 0f), Shader.TileMode.CLAMP
-                )
-                c.save(); c.translate(x, y); c.scale(1f, 0.34f); c.translate(-x, -y)
-                paint.shader = g
-                c.drawCircle(x, y, rx, paint)
-                c.restore()
+                drawRadial(c, snowBitmap, x, y, rx, rx * 0.34f, winter)
             }
-            paint.shader = null
         }
         val cloudW = clamp01(weatherW("cloudy") + weatherW("rain") * 0.7f + weatherW("drizzle") * 0.4f)
         if (cloudW > 0.03f) {
@@ -637,16 +683,8 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
                 val x = ((hx * (W + 520f) + env.clock * (14f + hx * 12f)) % (W + 520f)) - 260f
                 val y = hy * H
                 val cr = baseW * (1.1f + hx * 1.2f)
-                val g = RadialGradient(
-                    x, y, cr, rgba(70, 105, 95, 0.15f * cloudW),
-                    rgba(70, 105, 95, 0f), Shader.TileMode.CLAMP
-                )
-                c.save(); c.translate(x, y); c.scale(1f, 0.42f); c.translate(-x, -y)
-                paint.shader = g
-                c.drawCircle(x, y, cr, paint)
-                c.restore()
+                drawRadial(c, cloudBitmap, x, y, cr, cr * 0.42f, cloudW)
             }
-            paint.shader = null
         }
         if (env.rainbow > 0) {
             val progress = 1f - env.rainbow / 18f
@@ -685,10 +723,6 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
         val particleK = if (reduced) 0.45f else 1f
         val dark = envDarkness(); val golden = envGolden()
         val dim = weatherW("cloudy") * 0.10f + weatherW("rain") * 0.16f + weatherW("foggy") * 0.05f
-        if (dim > 0.005f) {
-            paint.color = rgba(90, 110, 132, dim)
-            c.drawRect(0f, 0f, W, H, paint)
-        }
         var tint: FloatArray? = null
         for (i in 1 until timeTint.size) {
             if (env.hour <= timeTint[i][0]) {
@@ -698,8 +732,15 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
                 break
             }
         }
-        if (tint != null && tint[3] > 0.004f) {
-            paint.color = rgba(tint[0].roundToInt(), tint[1].roundToInt(), tint[2].roundToInt(), tint[3])
+        // Dim cuaca + tint waktu digabung satu rect (hasil sama,
+        // satu pass full-screen lbh sedikit di raster software).
+        val dimColor = if (dim > 0.005f) rgba(90, 110, 132, dim) else 0
+        val tintColor = if (tint != null && tint[3] > 0.004f)
+            rgba(tint[0].roundToInt(), tint[1].roundToInt(), tint[2].roundToInt(), tint[3])
+        else 0
+        val overlay = compositeOverlay(dimColor, tintColor)
+        if (overlay != 0) {
+            paint.color = overlay
             c.drawRect(0f, 0f, W, H, paint)
         }
         if (dark > 0.3f) {
@@ -740,16 +781,8 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
                 val x = ((hx * (W + 480f) + t * (9f + hx * 8f)) % (W + 480f)) - 240f
                 val y = (0.08f + hy * 0.88f) * H
                 val fr = baseW * (1.4f + hx * 1.6f)
-                val g = RadialGradient(
-                    x, y, fr, rgba(244, 248, 246, 0.30f * fogW),
-                    rgba(244, 248, 246, 0f), Shader.TileMode.CLAMP
-                )
-                c.save(); c.translate(x, y); c.scale(1f, 0.30f); c.translate(-x, -y)
-                paint.shader = g
-                c.drawCircle(x, y, fr, paint)
-                c.restore()
+                drawRadial(c, fogBitmap, x, y, fr, fr * 0.30f, fogW)
             }
-            paint.shader = null
         }
         val winter = seasonW("winter")
         val rainA = precipW() * (1 - winter)
