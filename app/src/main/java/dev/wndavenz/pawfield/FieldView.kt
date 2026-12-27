@@ -1,0 +1,1559 @@
+package dev.wndavenz.pawfield
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RadialGradient
+import android.graphics.RectF
+import android.graphics.Shader
+import android.provider.Settings
+import android.view.Choreographer
+import android.view.MotionEvent
+import android.view.View
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.ceil
+import kotlin.math.cos
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.pow
+import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.random.Random
+
+/**
+ * Ladang Hewan native: port setia dr Space ladang-hewan (ALL PASS
+ * di device). Koordinat kerja = dp (px CSS di Space), canvas
+ * diskala density pas gambar. Hewan dirender mesin asli Pitterpat
+ * lewat JNI di 45 fps kualitas penuh, adaptif mati atas pilihan
+ * pemilik. Tanpa toast, tanpa teleport.
+ */
+class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
+
+    private val density = resources.displayMetrics.density
+    private val reduced: Boolean = runCatching {
+        Settings.Global.getFloat(
+            context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f
+        ) == 0f
+    }.getOrDefault(false)
+
+    private var W = 0f
+    private var H = 0f
+    private var fieldTop = 0f
+    private var fieldBottom = 0f
+    private var baseW = 160f
+    private var backdrop: Bitmap? = null
+    private var placed = false
+
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val rnd = Random.Default
+
+    private fun depthT(y: Float) =
+        max(0f, min(1f, (y - fieldTop) / max(1f, fieldBottom - fieldTop)))
+
+    private fun depthScale(y: Float) = 0.42f + 0.73f * depthT(y).pow(0.85f)
+
+    private fun rgba(r: Int, g: Int, b: Int, a: Float) =
+        Color.argb((a.coerceIn(0f, 1f) * 255).roundToInt(), r, g, b)
+
+    private fun hex(s: String) = Color.parseColor(s)
+
+    // ---------- backdrop rumput ----------
+    private fun paintBackdrop() {
+        val bw = max(2, (W * density).roundToInt())
+        val bh = max(2, (H * density).roundToInt())
+        val bmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
+        val b = Canvas(bmp)
+        b.scale(density, density)
+        val grass = LinearGradient(
+            0f, 0f, 0f, H,
+            intArrayOf(hex("#d9f4c9"), hex("#b9e8b2"), hex("#93d39c"), hex("#7fc48c")),
+            floatArrayOf(0f, 0.35f, 0.75f, 1f), Shader.TileMode.CLAMP
+        )
+        paint.shader = grass
+        paint.style = Paint.Style.FILL
+        b.drawRect(0f, 0f, W, H, paint)
+        paint.shader = null
+        val patchColors = arrayOf(
+            intArrayOf(255, 255, 255), intArrayOf(110, 190, 125),
+            intArrayOf(230, 246, 190)
+        )
+        for (i in 0 until 90) {
+            val py = rnd.nextFloat().pow(1.35f) * H
+            val t = py / H
+            val px = rnd.nextFloat() * W
+            val rx = (30f + rnd.nextFloat() * 90f) * (0.35f + t)
+            val ry = rx * (0.16f + 0.1f * t)
+            val c = patchColors[rnd.nextInt(patchColors.size)]
+            val g = RadialGradient(
+                px, py, rx,
+                rgba(c[0], c[1], c[2], 0.05f + 0.1f * t),
+                rgba(c[0], c[1], c[2], 0f), Shader.TileMode.CLAMP
+            )
+            b.save()
+            b.translate(px, py); b.scale(1f, ry / rx); b.translate(-px, -py)
+            paint.shader = g
+            b.drawCircle(px, py, rx, paint)
+            b.restore()
+        }
+        paint.shader = null
+        paint.style = Paint.Style.STROKE
+        paint.strokeCap = Paint.Cap.ROUND
+        val strokes = (W * H / 2600f).roundToInt()
+        val path = Path()
+        for (j in 0 until strokes) {
+            val gy = rnd.nextFloat().pow(1.5f) * H
+            val gt = gy / H
+            val gx = rnd.nextFloat() * W
+            val len = 2f + gt * 7f * rnd.nextFloat()
+            val lean = (rnd.nextFloat() - 0.5f) * len * 0.7f
+            paint.color = if (rnd.nextFloat() < 0.5f)
+                rgba(84, 158, 102, 0.10f + 0.14f * gt)
+            else rgba(214, 246, 205, 0.12f + 0.16f * gt)
+            paint.strokeWidth = 1f + gt * 1.1f
+            path.reset()
+            path.moveTo(gx, gy)
+            path.quadTo(gx + lean * 0.4f, gy - len * 0.6f, gx + lean, gy - len)
+            b.drawPath(path, paint)
+        }
+        paint.style = Paint.Style.FILL
+        backdrop = bmp
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        val oldW = W; val oldTop = fieldTop; val oldBottom = fieldBottom
+        W = w / density; H = h / density
+        baseW = max(118f, min(300f, min(W * 0.42f, H * 0.34f)))
+        fieldTop = min(H * 0.16f, baseW * 0.30f)
+        fieldBottom = H * 0.985f
+        paintBackdrop()
+        if (!placed) {
+            placeStarts(); placed = true
+        } else if (oldW > 0 && oldBottom > oldTop) {
+            for (a in animals) {
+                a.x *= W / oldW; a.tx *= W / oldW
+                a.y = fieldTop + (a.y - oldTop) / (oldBottom - oldTop) * (fieldBottom - fieldTop)
+                a.ty = fieldTop + (a.ty - oldTop) / (oldBottom - oldTop) * (fieldBottom - fieldTop)
+                a.x = a.x.coerceIn(24f, max(24f, W - 24f))
+                a.y = a.y.coerceIn(fieldTop, fieldBottom)
+                a.tx = a.tx.coerceIn(24f, max(24f, W - 24f))
+                a.ty = a.ty.coerceIn(fieldTop, fieldBottom)
+            }
+        }
+    }
+
+    // ---------- hewan ----------
+    class Def(
+        val id: String, val idx: Int, val sizeK: Float, val speed: Float,
+        val startX: Float, val startY: Float, val hx: Float, val hy: Float,
+        val wWalk: Float, val wIdle: Float, val wSit: Float, val wSleep: Float,
+        val moves: Array<String>
+    )
+
+    class Trick(val mode: Int, val move: Int, var dur: Float, val chain: Int) {
+        var t = 0f
+    }
+
+    inner class Animal(val def: Def, i: Int) {
+        val id get() = def.id
+        var x = 0f; var y = 0f; var tx = 0f; var ty = 0f; var lift = 0f
+        var hx: Float; var hy: Float; var thx: Float; var thy: Float
+        var state = "idle"
+        var timer = 0.6f + i * 0.9f
+        var walkPhase = rnd.nextFloat() * 6.28f
+        var speedNow = 0f
+        var sitAmt = 0f
+        var graze = 0f; var grazeAt = 2f + rnd.nextFloat() * 5f
+        var leanAmt = 0f; var eyeK = 1f; var lookUp = 0f
+        var trick: Trick? = null
+        var lastMove = -1
+        var drift = 0f
+        var trickAt = 7f + i * 6f + rnd.nextFloat() * 10f
+        var shakeIn = 4f + rnd.nextFloat() * 14f
+        val phase = i * 1.7f
+        var blinkAt = 1f + rnd.nextFloat() * 3f
+        var blinkT = 0f
+        var sprite: Bitmap? = null
+        val buffer: ByteBuffer =
+            ByteBuffer.allocateDirect(900 * 900 * 4).order(ByteOrder.nativeOrder())
+
+        init {
+            val hl = hypot(def.hx, def.hy)
+            hx = def.hx / hl; hy = def.hy / hl; thx = hx; thy = hy
+        }
+    }
+
+    private val defs = arrayOf(
+        Def("dudul", 0, 1f, 1f, 0.16f, 0.55f, 0.8f, 0.35f, 5f, 3f, 2.5f, 1f,
+            arrayOf("Awoo", "Play bow", "Roll in something", "Follow a scent", "Dig",
+                "Shake off the snow", "Sleep nose under tail", "Bounce like a pup",
+                "Dig in and hide")),
+        Def("steve", 1, 1f, 1.12f, 0.72f, 0.34f, -0.85f, 0.3f, 6f, 3f, 2f, 0.7f,
+            arrayOf("Pounce like a mouser", "Giggle", "Sniff around", "Roll about",
+                "Wrap up in its tail", "Scratch an ear", "Sleep under its tail",
+                "Do a happy dance", "Dig in and hide")),
+        Def("alex", 2, 1f, 1.35f, 0.86f, 0.72f, -0.7f, -0.45f, 7f, 2.5f, 2f, 0.5f,
+            arrayOf("Binky", "Flop over", "Loaf", "Stand up and look", "Wash an ear",
+                "Thump", "Snooze stretched out", "Melt", "Dig in and hide")),
+        Def("villager", 3, 1f, 0.68f, 0.38f, 0.22f, 0.55f, 0.6f, 4f, 3f, 3.5f, 1.6f,
+            arrayOf("Wear a yuzu", "Take a hot bath", "Chew", "Consider playing",
+                "Flop over", "Wiggle its ears", "Nod off", "Be at peace",
+                "Dive out of sight")),
+        Def("cat", 4, 0.62f, 0.88f, 0.52f, 0.88f, -0.4f, 0.75f, 2.5f, 2f, 3f, 6f,
+            arrayOf("Loaf", "Curl into a shrimp", "Make biscuits", "Curl up and sleep",
+                "Bat the cursor", "Wash its face", "Have a big stretch", "Purr",
+                "Hide in a box"))
+    )
+    private val animals: List<Animal> = defs.mapIndexed { i, d -> Animal(d, i) }
+
+    init {
+        animals[4].state = "sleep"
+        animals[4].timer = 14f
+        animals[4].sitAmt = 0.85f
+        Pitterpat.init()
+    }
+
+    private fun placeStarts() {
+        for (a in animals) {
+            a.x = W * a.def.startX; a.tx = a.x
+            a.y = fieldTop + (fieldBottom - fieldTop) * a.def.startY; a.ty = a.y
+        }
+    }
+
+    private fun byId(id: String) = animals.first { it.id == id }
+
+    private fun pickState(a: Animal) {
+        val dark = envDarkness(); val wet = precipW()
+        val weights = linkedMapOf(
+            "walk" to a.def.wWalk * (1 - dark * 0.45f) * (1 - wet * 0.3f) *
+                (1 - weatherW("foggy") * 0.25f),
+            "idle" to a.def.wIdle,
+            "sit" to a.def.wSit * (1 + wet * 0.4f),
+            "sleep" to a.def.wSleep * (1 + dark * 4f) * (1 + seasonW("winter") * 0.5f)
+        )
+        var total = 0f; for (v in weights.values) total += v
+        var r = rnd.nextFloat() * total
+        var next = "idle"
+        for ((k, v) in weights) { r -= v; if (r <= 0) { next = k; break } }
+        if (next == a.state && next != "walk") next = "walk"
+        setState(a, next)
+    }
+
+    private fun setState(a: Animal, next: String) {
+        a.state = next
+        when (next) {
+            "walk" -> {
+                val margin = baseW * 0.2f
+                for (tries in 0 until 12) {
+                    a.tx = margin + rnd.nextFloat() * max(60f, W - margin * 2)
+                    a.ty = fieldTop + rnd.nextFloat().pow(0.8f) * (fieldBottom - fieldTop)
+                    if (hypot(a.tx - a.x, (a.ty - a.y) * 1.8f) > W * 0.22f) break
+                }
+                a.timer = 45f
+            }
+            "idle" -> { a.timer = 2.5f + rnd.nextFloat() * 4f; turnTo(a, (rnd.nextFloat() - 0.5f) * 2.2f) }
+            "sit" -> { a.timer = 4f + rnd.nextFloat() * 6f; turnTo(a, (rnd.nextFloat() - 0.5f) * 1.5f) }
+            "sleep" -> a.timer = if (a.id == "cat") 10f + rnd.nextFloat() * 14f
+                else 7f + rnd.nextFloat() * 8f
+        }
+    }
+
+    private fun turnTo(a: Animal, delta: Float) {
+        val ang = atan2(a.hy, a.hx) + delta
+        a.thx = cos(ang); a.thy = sin(ang)
+    }
+
+    // ---------- trick asli upstream ----------
+    companion object {
+        const val MODE_IDLE = 0
+        const val MODE_WALK = 1
+        const val MODE_SLEEP = 16
+        const val MODE_TRICK = 100
+        const val MODE_HIDE = 108
+        const val MODE_EMERGE = 109
+        const val MODE_WAKE = 110
+    }
+
+    private val shakeMove = mapOf("dudul" to 5, "steve" to 3, "alex" to 1, "villager" to 5, "cat" to 5)
+    private val sleepMove = mapOf("dudul" to 6, "steve" to 6, "alex" to 6, "villager" to 6, "cat" to 3)
+    private val wakeMove = mapOf("dudul" to 7, "steve" to 7, "alex" to 0, "villager" to 5, "cat" to 6)
+    private val pleasant = mapOf(
+        "dudul" to intArrayOf(0, 1, 7), "steve" to intArrayOf(1, 7, 2),
+        "alex" to intArrayOf(0, 1, 3), "villager" to intArrayOf(0, 5, 7),
+        "cat" to intArrayOf(2, 7, 5)
+    )
+
+    private fun trickSeconds(a: Animal, mode: Int): Float {
+        val secs = Pitterpat.moveSeconds(a.def.idx, mode)
+        return if (secs != 0f) secs else 3f
+    }
+
+    private fun startTrick(a: Animal, moveIdx: Int) {
+        val mode = if (moveIdx >= 8) MODE_HIDE else MODE_TRICK + moveIdx
+        val secs = trickSeconds(a, mode)
+        a.lastMove = moveIdx
+        a.trick = Trick(
+            mode, moveIdx,
+            if (secs < 0) 6f + rnd.nextFloat() * 3f else secs,
+            when { secs < 0 -> MODE_WAKE; moveIdx >= 8 -> MODE_EMERGE; else -> 0 }
+        )
+        a.drift = 0f
+        val side = if (a.hx >= 0) 1f else -1f
+        val yaw = side * 0.62f - (PI / 2).toFloat()
+        a.thx = cos(yaw); a.thy = -sin(yaw)
+    }
+
+    private fun randomTrick(a: Animal) {
+        val move = when {
+            precipW() > 0.35f && rnd.nextFloat() < 0.5f -> shakeMove[a.id]!!
+            envDarkness() > 0.65f && rnd.nextFloat() < 0.45f -> sleepMove[a.id]!!
+            else -> {
+                var m: Int
+                do { m = rnd.nextInt(9) } while (m == a.lastMove)
+                m
+            }
+        }
+        startTrick(a, move)
+    }
+
+    private fun endTrick(a: Animal) {
+        val chain = a.trick?.chain ?: 0
+        a.trick = null
+        a.drift = 0f
+        if (chain != 0) {
+            a.trick = Trick(chain, -1, max(0.8f, trickSeconds(a, chain)), 0)
+        } else {
+            setState(a, "idle")
+            a.timer = 1.5f + rnd.nextFloat() * 2.5f
+        }
+        a.trickAt = (24f + rnd.nextFloat() * 34f) * (1 + envDarkness() * 0.9f)
+    }
+
+    private fun updateTrick(a: Animal, dt: Float) {
+        val tr = a.trick ?: return
+        tr.t += dt
+        a.speedNow += (0f - a.speedNow) * min(1f, dt * 5f)
+        steerHeading(a, dt, 3.2f)
+        if (a.drift != 0f) {
+            val pxPerUnit = baseW * depthScale(a.y) * a.def.sizeK / 2.5f
+            a.x += a.hx * a.drift * pxPerUnit * dt
+            a.y += a.hy * a.drift * pxPerUnit * 0.45f * dt
+            val margin = baseW * 0.16f
+            a.x = a.x.coerceIn(margin, max(margin, W - margin))
+            a.y = a.y.coerceIn(fieldTop, fieldBottom)
+        }
+        if (tr.t >= tr.dur) endTrick(a)
+    }
+
+    // ---------- lingkungan: waktu + cuaca + musim ----------
+    private val seasonNames = arrayOf("spring", "summer", "autumn", "winter")
+    private val weatherNames = arrayOf("clear", "cloudy", "drizzle", "rain", "windy", "foggy")
+
+    private class Pending(val at: Float, val id: String, val kind: String)
+
+    private inner class Env {
+        var clock = 0f
+        var hour = rnd.nextFloat() * 24f
+        var dayLength = 240f + rnd.nextFloat() * 120f
+        var weather = "clear"
+        var weatherIn = 60f + rnd.nextFloat() * 90f
+        val weatherWeights = linkedMapOf(
+            "clear" to 1f, "cloudy" to 0f, "drizzle" to 0f,
+            "rain" to 0f, "windy" to 0f, "foggy" to 0f
+        )
+        var season: String = seasonNames[rnd.nextInt(4)]
+        var seasonIn = 180f + rnd.nextFloat() * 120f
+        val seasonWeights = linkedMapOf(
+            "spring" to 0f, "summer" to 0f, "autumn" to 0f, "winter" to 0f
+        )
+        var rainbow = 0f
+        val pending = mutableListOf<Pending>()
+        val seed = rnd.nextFloat() * 100f
+    }
+
+    private val env = Env()
+
+    init {
+        env.seasonWeights[env.season] = 1f
+        setWeather(pickWeighted(weatherTable()), true)
+    }
+
+    private fun clamp01(v: Float) = v.coerceIn(0f, 1f)
+
+    private fun keyLerp(keys: Array<FloatArray>, hour: Float): Float {
+        for (i in 1 until keys.size) {
+            if (hour <= keys[i][0]) {
+                val a = keys[i - 1]; val b = keys[i]
+                val t = (hour - a[0]) / max(0.001f, b[0] - a[0])
+                return a[1] + (b[1] - a[1]) * t
+            }
+        }
+        return keys[keys.size - 1][1]
+    }
+
+    private fun envDarkness() = keyLerp(
+        arrayOf(
+            floatArrayOf(0f, 1f), floatArrayOf(4.5f, 1f), floatArrayOf(6f, 0.55f),
+            floatArrayOf(7.5f, 0.12f), floatArrayOf(9f, 0f), floatArrayOf(17f, 0f),
+            floatArrayOf(18.5f, 0.28f), floatArrayOf(19.8f, 0.72f),
+            floatArrayOf(21f, 1f), floatArrayOf(24f, 1f)
+        ), env.hour
+    )
+
+    private fun envGolden() = keyLerp(
+        arrayOf(
+            floatArrayOf(0f, 0f), floatArrayOf(5.5f, 0.2f), floatArrayOf(6.5f, 1f),
+            floatArrayOf(8f, 0.25f), floatArrayOf(10f, 0f), floatArrayOf(16.5f, 0f),
+            floatArrayOf(18.3f, 1f), floatArrayOf(19.5f, 0.35f),
+            floatArrayOf(20.5f, 0f), floatArrayOf(24f, 0f)
+        ), env.hour
+    )
+
+    private fun seasonW(name: String) = env.seasonWeights[name] ?: 0f
+    private fun weatherW(name: String) = env.weatherWeights[name] ?: 0f
+    private fun precipW() = weatherW("drizzle") * 0.45f + weatherW("rain")
+    private fun envSpeedK() =
+        (1 - weatherW("foggy") * 0.35f) * (1 - envDarkness() * 0.15f) *
+            (1 + weatherW("rain") * 0.12f) * (1 - weatherW("windy") * 0.08f)
+
+    private fun pickWeighted(table: Map<String, Float>): String {
+        var total = 0f; for (v in table.values) total += v
+        var r = rnd.nextFloat() * total
+        for ((k, v) in table) { r -= v; if (r <= 0) return k }
+        return "clear"
+    }
+
+    private fun weatherTable(): MutableMap<String, Float> {
+        val t = when (env.season) {
+            "spring" -> mapOf("clear" to 30f, "cloudy" to 25f, "drizzle" to 20f, "rain" to 10f, "windy" to 10f, "foggy" to 5f)
+            "summer" -> mapOf("clear" to 45f, "cloudy" to 20f, "drizzle" to 10f, "rain" to 8f, "windy" to 12f, "foggy" to 5f)
+            "autumn" -> mapOf("clear" to 25f, "cloudy" to 25f, "drizzle" to 15f, "rain" to 12f, "windy" to 18f, "foggy" to 5f)
+            else -> mapOf("clear" to 30f, "cloudy" to 30f, "drizzle" to 15f, "rain" to 10f, "windy" to 10f, "foggy" to 5f)
+        }
+        val out = t.toMutableMap()
+        if (envDarkness() > 0.6f) {
+            out["foggy"] = (out["foggy"] ?: 0f) + 10f
+            out["clear"] = max(5f, (out["clear"] ?: 0f) - 10f)
+        }
+        return out
+    }
+
+    private fun setWeather(type: String, instant: Boolean = false) {
+        if (type !in weatherNames) return
+        val wasWet = env.weather == "rain" || env.weather == "drizzle"
+        env.weather = type
+        env.weatherIn = 60f + rnd.nextFloat() * 90f
+        if (instant) for (n in weatherNames) env.weatherWeights[n] = if (n == type) 1f else 0f
+        if (wasWet && (type == "clear" || type == "cloudy") && envDarkness() < 0.45f)
+            env.rainbow = 18f
+    }
+
+    private fun setSeason(name: String) {
+        if (name !in seasonNames) return
+        env.season = name
+        env.seasonIn = 180f + rnd.nextFloat() * 120f
+    }
+
+    private fun blendWeights(weights: MutableMap<String, Float>, target: String, rate: Float) {
+        for (k in weights.keys.toList()) {
+            val goal = if (k == target) 1f else 0f
+            var v = (weights[k] ?: 0f) + (goal - (weights[k] ?: 0f)) * min(1f, rate)
+            if (abs(goal - v) < 0.002f) v = goal
+            weights[k] = v
+        }
+    }
+
+    private fun crossedMark(prev: Float, now: Float, mark: Float) =
+        (prev < mark && now >= mark) || (now < prev && (mark > prev || mark <= now))
+
+    private fun updateEnv(dt: Float) {
+        env.clock += dt
+        val prevHour = env.hour
+        env.hour += dt / env.dayLength * 24f
+        if (env.hour >= 24f) {
+            env.hour -= 24f
+            env.dayLength = 240f + rnd.nextFloat() * 120f
+        }
+        if (crossedMark(prevHour, env.hour, 6.3f)) {
+            animals.forEachIndexed { i, a ->
+                env.pending.add(Pending(env.clock + i * 1.3f + rnd.nextFloat(), a.id, "wake"))
+            }
+        }
+        if (crossedMark(prevHour, env.hour, 19.6f)) {
+            animals.shuffled(rnd).take(3).forEachIndexed { i, a ->
+                env.pending.add(Pending(env.clock + i * 2f + rnd.nextFloat() * 2f, a.id, "sleep"))
+            }
+        }
+        env.pending.removeAll { p ->
+            if (env.clock < p.at) false else {
+                val a = byId(p.id)
+                if (a.trick == null && evCur == null) {
+                    if (p.kind == "wake" && a.state == "sleep") {
+                        a.state = "idle"; a.timer = 2f
+                        startTrick(a, wakeMove[a.id]!!)
+                    } else if (p.kind == "sleep" && (a.state == "idle" || a.state == "sit")) {
+                        setState(a, "sleep")
+                    }
+                }
+                true
+            }
+        }
+        env.weatherIn -= dt
+        if (env.weatherIn <= 0) {
+            val table = weatherTable()
+            table[env.weather] = 0f
+            setWeather(pickWeighted(table))
+        }
+        env.seasonIn -= dt
+        if (env.seasonIn <= 0) {
+            val others = seasonNames.filter { it != env.season }
+            setSeason(others[rnd.nextInt(others.size)])
+        }
+        blendWeights(env.weatherWeights, env.weather, dt / 9f)
+        blendWeights(env.seasonWeights, env.season, dt / 20f)
+        if (env.rainbow > 0) env.rainbow -= dt
+        if (precipW() > 0.35f && evCur == null) {
+            for (a in animals) {
+                if (a.trick != null || (a.state != "idle" && a.state != "sit")) continue
+                a.shakeIn -= dt
+                if (a.shakeIn <= 0) {
+                    a.shakeIn = 16f + rnd.nextFloat() * 24f
+                    startTrick(a, shakeMove[a.id]!!)
+                }
+            }
+        }
+    }
+
+    private fun fx(nx: Float) = nx * W
+    private fun fy(ny: Float) = fieldTop + ny * (fieldBottom - fieldTop)
+    private fun hash(n: Float): Float {
+        val x = sin(n * 127.1f + 311.7f) * 43758.5453f
+        return x - kotlin.math.floor(x)
+    }
+
+    private fun butterflyAlpha() = clamp01(
+        (seasonW("spring") + seasonW("summer")) *
+            (weatherW("clear") + weatherW("cloudy") * 0.6f) *
+            (1 - envDarkness()) * (1 - precipW())
+    )
+
+    private fun paintEnvGround(c: Canvas) {
+        val tints = mapOf(
+            "spring" to rgba(168, 242, 168, 0.10f),
+            "summer" to rgba(52, 176, 84, 0.09f),
+            "autumn" to rgba(242, 150, 52, 0.17f),
+            "winter" to rgba(236, 246, 255, 0.38f)
+        )
+        for (name in seasonNames) {
+            val wgt = seasonW(name)
+            if (wgt < 0.02f) continue
+            paint.color = tints[name]!!
+            paint.alpha = (wgt * Color.alpha(tints[name]!!)).roundToInt()
+            c.drawRect(0f, 0f, W, H, paint)
+        }
+        paint.alpha = 255
+        val spring = seasonW("spring"); val summer = seasonW("summer")
+        val autumn = seasonW("autumn"); val winter = seasonW("winter")
+        if (spring > 0.03f || summer > 0.03f || autumn > 0.03f) {
+            val flowerColors = intArrayOf(hex("#f7c3d4"), hex("#fff3f6"), hex("#fde68a"), hex("#c4b5fd"))
+            val leafColors = intArrayOf(hex("#e8833a"), hex("#d95f43"), hex("#f2b04a"), hex("#b85c38"))
+            for (i in 0 until 80) {
+                val hx = hash(i * 3.1f + 7f); val hy = hash(i * 7.7f + 3f)
+                val x = hx * W; val y = hy.pow(1.2f) * H
+                val size = 1.6f + (y / H) * 3.4f
+                if (spring > 0.03f) {
+                    paint.color = flowerColors[i % flowerColors.size]
+                    paint.alpha = (spring * 0.85f * 255).roundToInt()
+                    c.drawCircle(x, y, size, paint)
+                    paint.color = hex("#f6c453")
+                    paint.alpha = (spring * 0.85f * 255).roundToInt()
+                    c.drawCircle(x, y, size * 0.38f, paint)
+                }
+                if (summer > 0.03f && i % 2 == 0) {
+                    paint.color = hex("#2f8f57")
+                    paint.alpha = (summer * 0.25f * 255).roundToInt()
+                    c.save(); c.translate(x, y); c.rotate(hx * 171.9f)
+                    c.drawOval(RectF(-size * 1.5f, -size * 0.8f, size * 1.5f, size * 0.8f), paint)
+                    c.restore()
+                }
+                if (autumn > 0.03f) {
+                    paint.color = leafColors[i % leafColors.size]
+                    paint.alpha = (autumn * 0.8f * 255).roundToInt()
+                    c.save(); c.translate(x, y); c.rotate(hx * 360f)
+                    c.drawOval(RectF(-size * 1.7f, -size * 0.95f, size * 1.7f, size * 0.95f), paint)
+                    c.restore()
+                }
+            }
+            paint.alpha = 255
+        }
+        if (winter > 0.03f) {
+            for (i in 0 until 30) {
+                val hx = hash(i * 5.9f + 11f); val hy = hash(i * 9.3f + 5f)
+                val x = hx * W; val y = hy.pow(1.15f) * H
+                val rx = (26f + hx * 60f) * (0.4f + y / H)
+                val g = RadialGradient(
+                    x, y, rx, rgba(255, 255, 255, 0.5f * winter),
+                    rgba(255, 255, 255, 0f), Shader.TileMode.CLAMP
+                )
+                c.save(); c.translate(x, y); c.scale(1f, 0.34f); c.translate(-x, -y)
+                paint.shader = g
+                c.drawCircle(x, y, rx, paint)
+                c.restore()
+            }
+            paint.shader = null
+        }
+        val cloudW = clamp01(weatherW("cloudy") + weatherW("rain") * 0.7f + weatherW("drizzle") * 0.4f)
+        if (cloudW > 0.03f) {
+            for (i in 0 until 5) {
+                val hx = hash(i * 13.7f + env.seed); val hy = hash(i * 4.9f + env.seed)
+                val x = ((hx * (W + 520f) + env.clock * (14f + hx * 12f)) % (W + 520f)) - 260f
+                val y = hy * H
+                val cr = baseW * (1.1f + hx * 1.2f)
+                val g = RadialGradient(
+                    x, y, cr, rgba(70, 105, 95, 0.15f * cloudW),
+                    rgba(70, 105, 95, 0f), Shader.TileMode.CLAMP
+                )
+                c.save(); c.translate(x, y); c.scale(1f, 0.42f); c.translate(-x, -y)
+                paint.shader = g
+                c.drawCircle(x, y, cr, paint)
+                c.restore()
+            }
+            paint.shader = null
+        }
+        if (env.rainbow > 0) {
+            val progress = 1f - env.rainbow / 18f
+            val alpha = sin(progress * PI.toFloat()) * 0.5f * (1 - envDarkness())
+            if (alpha > 0.01f) {
+                val colors = arrayOf("#f28b82", "#fbbc7a", "#fde68a", "#a7d7a0", "#93c5e8", "#b7a6e3")
+                val cx = W / 2; val cy = fy(1.08f)
+                val radius = min(W * 0.64f, H * 0.78f)
+                paint.style = Paint.Style.STROKE
+                paint.strokeCap = Paint.Cap.ROUND
+                paint.strokeWidth = baseW * 0.05f
+                colors.forEachIndexed { ci, color ->
+                    paint.color = hex(color)
+                    paint.alpha = (alpha * 255).roundToInt()
+                    val r = radius - ci * baseW * 0.052f
+                    c.drawArc(RectF(cx - r, cy - r * 1.8f, cx + r, cy + r * 1.8f),
+                        180f, 180f, false, paint)
+                }
+                paint.alpha = 255
+                paint.style = Paint.Style.FILL
+            }
+        }
+    }
+
+    private val timeTint = arrayOf(
+        floatArrayOf(0f, 16f, 26f, 70f, 0.50f), floatArrayOf(4.5f, 16f, 26f, 70f, 0.48f),
+        floatArrayOf(5.5f, 74f, 62f, 118f, 0.36f), floatArrayOf(6.5f, 255f, 148f, 88f, 0.20f),
+        floatArrayOf(8f, 255f, 222f, 168f, 0.06f), floatArrayOf(11f, 255f, 255f, 244f, 0f),
+        floatArrayOf(15f, 255f, 242f, 205f, 0.04f), floatArrayOf(17.5f, 255f, 182f, 96f, 0.15f),
+        floatArrayOf(18.8f, 255f, 116f, 78f, 0.25f), floatArrayOf(19.8f, 88f, 68f, 140f, 0.38f),
+        floatArrayOf(21f, 18f, 28f, 74f, 0.50f), floatArrayOf(24f, 16f, 26f, 70f, 0.50f)
+    )
+
+    private fun paintEnvFront(c: Canvas) {
+        val t = env.clock
+        val particleK = if (reduced) 0.45f else 1f
+        val dark = envDarkness(); val golden = envGolden()
+        val dim = weatherW("cloudy") * 0.10f + weatherW("rain") * 0.16f + weatherW("foggy") * 0.05f
+        if (dim > 0.005f) {
+            paint.color = rgba(90, 110, 132, dim)
+            c.drawRect(0f, 0f, W, H, paint)
+        }
+        var tint: FloatArray? = null
+        for (i in 1 until timeTint.size) {
+            if (env.hour <= timeTint[i][0]) {
+                val a = timeTint[i - 1]; val b = timeTint[i]
+                val f = (env.hour - a[0]) / max(0.001f, b[0] - a[0])
+                tint = FloatArray(4) { k -> a[k + 1] + (b[k + 1] - a[k + 1]) * f }
+                break
+            }
+        }
+        if (tint != null && tint[3] > 0.004f) {
+            paint.color = rgba(tint[0].roundToInt(), tint[1].roundToInt(), tint[2].roundToInt(), tint[3])
+            c.drawRect(0f, 0f, W, H, paint)
+        }
+        if (dark > 0.3f) {
+            for (i in 0 until 90) {
+                val hx = hash(i * 6.3f + 21f); val hy = hash(i * 11.1f + 9f)
+                val tw = 0.45f + 0.55f * abs(sin(t * 1.3f + i * 2.4f))
+                paint.color = rgba(255, 252, 230,
+                    (dark - 0.3f) / 0.7f * 0.75f * tw * (1 - precipW()) *
+                        (1 - weatherW("cloudy") * 0.7f))
+                c.drawCircle(hx * W, hy.pow(1.6f) * H * 0.85f, 0.8f + hx * 1.4f, paint)
+            }
+        }
+        val fireflyW = clamp01(dark * 1.1f + golden * 0.55f - 0.25f) * (1 - precipW())
+        if (fireflyW > 0.03f) {
+            val flies = (26 * particleK).roundToInt()
+            for (i in 0 until flies) {
+                val hx = hash(i * 4.3f + env.seed); val hy = hash(i * 8.7f + env.seed)
+                val x = hx * W + sin(t * (0.4f + hx * 0.5f) + i * 2.1f) * 34f
+                val y = fy(0.15f + hy * 0.75f) + cos(t * (0.5f + hy * 0.4f) + i * 1.3f) * 20f
+                val pulse = 0.45f + 0.55f * abs(sin(t * 1.6f + i * 1.9f))
+                val r = 9f + hx * 8f
+                paint.shader = RadialGradient(
+                    x, y, r, rgba(255, 240, 170, 0.8f * fireflyW * pulse),
+                    rgba(255, 240, 170, 0f), Shader.TileMode.CLAMP
+                )
+                c.drawCircle(x, y, r, paint)
+                paint.shader = null
+                paint.color = rgba(255, 250, 210, 0.95f * fireflyW * pulse)
+                c.drawCircle(x, y, 1.8f, paint)
+            }
+        }
+        val fogW = weatherW("foggy")
+        if (fogW > 0.02f) {
+            paint.color = rgba(238, 244, 242, 0.12f * fogW)
+            c.drawRect(0f, 0f, W, H, paint)
+            for (i in 0 until 7) {
+                val hx = hash(i * 8.9f + env.seed); val hy = hash(i * 3.7f + env.seed)
+                val x = ((hx * (W + 480f) + t * (9f + hx * 8f)) % (W + 480f)) - 240f
+                val y = (0.08f + hy * 0.88f) * H
+                val fr = baseW * (1.4f + hx * 1.6f)
+                val g = RadialGradient(
+                    x, y, fr, rgba(244, 248, 246, 0.30f * fogW),
+                    rgba(244, 248, 246, 0f), Shader.TileMode.CLAMP
+                )
+                c.save(); c.translate(x, y); c.scale(1f, 0.30f); c.translate(-x, -y)
+                paint.shader = g
+                c.drawCircle(x, y, fr, paint)
+                c.restore()
+            }
+            paint.shader = null
+        }
+        val winter = seasonW("winter")
+        val rainA = precipW() * (1 - winter)
+        val snowA = precipW() * winter
+        if (rainA > 0.02f) {
+            val drops = (170 * rainA * particleK).roundToInt()
+            paint.style = Paint.Style.STROKE
+            paint.strokeCap = Paint.Cap.ROUND
+            paint.color = rgba(150, 195, 232, 0.55f * clamp01(rainA + 0.25f))
+            paint.strokeWidth = 1.6f
+            val path = Path()
+            for (i in 0 until drops) {
+                val hx = hash(i + env.seed); val hy = hash(i * 3.7f + env.seed)
+                val x = ((hx * (W + 120f) + t * 95f) % (W + 120f)) - 60f
+                val y = ((hy * (H + 80f) + t * (600f + hx * 280f)) % (H + 80f)) - 40f
+                path.moveTo(x, y); path.lineTo(x - 5f, y + 15f)
+            }
+            c.drawPath(path, paint)
+            paint.strokeWidth = 1.2f
+            for (i in 0 until 26) {
+                val hx = hash(i * 9.1f + env.seed); val hy = hash(i * 5.3f + env.seed)
+                val phase = (t * 1.4f + hx) % 1f
+                paint.color = rgba(205, 232, 250, rainA * (1 - phase) * 0.8f)
+                val r = 3f + phase * 9f
+                c.drawOval(RectF(hx * W - r, hy * H - r * 0.35f, hx * W + r, hy * H + r * 0.35f), paint)
+            }
+            paint.style = Paint.Style.FILL
+        }
+        val ambientSnow = winter * (weatherW("clear") + weatherW("cloudy")) * 0.35f
+        if (snowA + ambientSnow > 0.02f) {
+            val flakes = ((130 * snowA + 60 * ambientSnow) * particleK).roundToInt()
+            for (i in 0 until flakes) {
+                val hx = hash(i * 2.3f + env.seed); val hy = hash(i * 6.7f + env.seed)
+                val y = ((hy * (H + 40f) + t * (26f + hx * 30f)) % (H + 40f)) - 20f
+                val x = hx * W + sin(t * (0.6f + hx) + i * 1.9f) * 22f
+                paint.color = rgba(255, 255, 255,
+                    clamp01(snowA + ambientSnow) * (0.5f + hx * 0.5f) * 0.9f)
+                c.drawCircle(x, y, 1.4f + hx * 2.4f, paint)
+            }
+        }
+        val windW = weatherW("windy")
+        if (windW > 0.02f) {
+            val windColors = when {
+                seasonW("autumn") > 0.5f -> arrayOf("#e8833a", "#f2b04a", "#d95f43", "#c9e88a")
+                seasonW("spring") > 0.5f -> arrayOf("#f7c3d4", "#fff3f6", "#a7d7a0", "#c9e88a")
+                else -> arrayOf("#8fce7e", "#c9e88a", "#f6d47c", "#a7d7a0")
+            }
+            val bits = (44 * windW * particleK).roundToInt()
+            for (i in 0 until bits) {
+                val hx = hash(i * 1.3f + env.seed); val hy = hash(i * 7.9f + env.seed)
+                val x = ((hx * (W + 160f) + t * (250f + hx * 230f)) % (W + 160f)) - 80f
+                val y = hy * H + sin(t * 3f + i * 1.7f) * 20f
+                c.save()
+                c.translate(x, y)
+                c.rotate((t * (2f + hx * 3f) + i) * 57.2958f)
+                paint.color = hex(windColors[i % windColors.size])
+                paint.alpha = (windW * 0.85f * 255).roundToInt()
+                val rx = 6f + hx * 5f; val ry = 3f + hx * 2.5f
+                c.drawOval(RectF(-rx, -ry, rx, ry), paint)
+                c.restore()
+            }
+            paint.alpha = 255
+        }
+        val fallW = max(seasonW("spring"), seasonW("autumn")) *
+            (1 - precipW()) * (1 - windW * 0.6f)
+        if (fallW > 0.03f) {
+            val autumn = seasonW("autumn") > seasonW("spring")
+            val fallColors = if (autumn) arrayOf("#e8833a", "#f2b04a", "#d95f43")
+                else arrayOf("#f7c3d4", "#fff3f6", "#f7c3d4")
+            val falling = (36 * fallW * particleK).roundToInt()
+            for (i in 0 until falling) {
+                val hx = hash(i * 2.9f + env.seed); val hy = hash(i * 6.1f + env.seed)
+                val y = ((hy * (H + 60f) + t * (24f + hx * 30f)) % (H + 60f)) - 30f
+                val x = hx * W + sin(t * 0.8f + i * 1.7f) * 28f
+                c.save()
+                c.translate(x, y)
+                c.rotate(sin(t * 1.3f + i) * 0.9f * 57.2958f)
+                paint.color = hex(fallColors[i % fallColors.size])
+                paint.alpha = (fallW * 0.9f * 255).roundToInt()
+                val rx = 5f + hx * 4f; val ry = 3f + hx * 2f
+                c.drawOval(RectF(-rx, -ry, rx, ry), paint)
+                c.restore()
+            }
+            paint.alpha = 255
+        }
+        val bAlpha = butterflyAlpha()
+        if (bAlpha > 0.03f) {
+            val bx = W * (0.5f + 0.38f * sin(env.clock * 0.21f + env.seed))
+            val by = fy(0.45f + 0.25f * sin(env.clock * 0.33f + env.seed * 2f))
+            val flap = abs(cos(t * 15f)) * 0.85f + 0.15f
+            val wing = baseW * 0.085f
+            c.save()
+            c.translate(bx, by + sin(t * 6f) * 4f)
+            for (dirSign in intArrayOf(-1, 1)) {
+                paint.color = hex("#f6a85c")
+                paint.alpha = (bAlpha * 255).roundToInt()
+                c.save()
+                c.translate(dirSign * wing * flap, -wing * 0.25f)
+                c.rotate(dirSign * -0.5f * 57.2958f)
+                c.drawOval(RectF(-wing * flap, -wing * 0.72f, wing * flap, wing * 0.72f), paint)
+                c.restore()
+                paint.color = hex("#f7c3d4")
+                paint.alpha = (bAlpha * 255).roundToInt()
+                c.save()
+                c.translate(dirSign * wing * flap * 0.85f, wing * 0.42f)
+                c.rotate(dirSign * 0.5f * 57.2958f)
+                c.drawOval(
+                    RectF(-wing * flap * 0.72f, -wing * 0.5f, wing * flap * 0.72f, wing * 0.5f),
+                    paint
+                )
+                c.restore()
+            }
+            paint.color = hex("#5a4a52")
+            paint.alpha = (bAlpha * 255).roundToInt()
+            c.drawOval(RectF(-wing * 0.16f, -wing * 0.62f, wing * 0.16f, wing * 0.62f), paint)
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = 1.4f
+            val path = Path()
+            path.moveTo(0f, -wing * 0.55f)
+            path.quadTo(-wing * 0.4f, -wing * 1.05f, -wing * 0.62f, -wing * 1.1f)
+            path.moveTo(0f, -wing * 0.55f)
+            path.quadTo(wing * 0.4f, -wing * 1.05f, wing * 0.62f, -wing * 1.1f)
+            c.drawPath(path, paint)
+            paint.style = Paint.Style.FILL
+            paint.alpha = 255
+            c.restore()
+        }
+    }
+
+    // ---------- event sosial random ----------
+    private class Event(val type: String, val dur: Float) {
+        var t = 0f
+        var angles = mutableMapOf<String, Float>()
+        var turn = 0
+        var nextTrickAt = 10f
+        var order: List<String> = emptyList()
+        var dir = 1f
+        var angle = 0f
+        var waypoint = floatArrayOf(0.5f, 0.5f)
+        var burstUntil = 0f
+        var center = floatArrayOf(0.5f, 0.55f)
+        var slots = mutableMapOf<String, FloatArray>()
+        var lanes = mutableMapOf<String, Float>()
+        var factor = mutableMapOf<String, Float>()
+        var finished = mutableSetOf<String>()
+        var phase = "lineup"
+        var winner: String? = null
+        var woke = false
+    }
+
+    private val eventDurs = mapOf(
+        "picnic" to 34f, "parade" to 28f, "chase" to 20f,
+        "nap" to 26f, "race" to 18f
+    )
+    private var evCur: Event? = null
+    private var evNextIn = 45f + rnd.nextFloat() * 75f
+    private var evLast = ""
+
+    private fun envelope(t: Float, dur: Float, fadeIn: Float, fadeOut: Float) =
+        max(0f, min(1f, min(t / fadeIn, (dur - t) / fadeOut)))
+
+    private fun startEvent(type: String) {
+        val ev = Event(type, eventDurs[type] ?: 20f)
+        when (type) {
+            "picnic" -> {
+                animals.shuffled(rnd).forEachIndexed { i, a ->
+                    ev.angles[a.id] = (-PI / 2 + i * PI * 2 / animals.size).toFloat()
+                }
+            }
+            "parade" -> {
+                ev.order = listOf("dudul", "steve", "alex", "villager", "cat")
+                ev.dir = if (rnd.nextFloat() < 0.5f) 1f else -1f
+                val lead = byId("dudul")
+                ev.angle = atan2((lead.y - fy(0.52f)) / 0.34f, (lead.x - fx(0.5f)) / 0.36f)
+            }
+            "chase" -> {
+                ev.order = listOf("alex", "steve", "dudul", "cat", "villager")
+                ev.waypoint = floatArrayOf(
+                    0.15f + rnd.nextFloat() * 0.7f, 0.2f + rnd.nextFloat() * 0.65f
+                )
+            }
+            "nap" -> {
+                ev.center = floatArrayOf(
+                    0.36f + rnd.nextFloat() * 0.28f, 0.45f + rnd.nextFloat() * 0.2f
+                )
+                animals.forEachIndexed { i, a ->
+                    val ang = i * PI * 2 / animals.size + 0.5
+                    ev.slots[a.id] = floatArrayOf(cos(ang).toFloat(), sin(ang).toFloat())
+                }
+            }
+            "race" -> {
+                val lanes = mutableListOf(0.16f, 0.35f, 0.54f, 0.73f, 0.9f).shuffled(rnd)
+                animals.forEachIndexed { i, a -> ev.lanes[a.id] = lanes[i] }
+                for (a in animals) {
+                    ev.factor[a.id] = when (a.id) {
+                        "alex" -> 1.05f + rnd.nextFloat() * 0.2f
+                        "villager" -> 0.82f + rnd.nextFloat() * 0.24f
+                        else -> 0.92f + rnd.nextFloat() * 0.3f
+                    }
+                }
+            }
+        }
+        for (a in animals) a.graze = 0f
+        evCur = ev
+        evLast = type
+    }
+
+    private fun endEvent() {
+        evCur = null
+        evNextIn = 45f + rnd.nextFloat() * 75f
+        for (a in animals) {
+            a.leanAmt = 0f; a.eyeK = 1f; a.lookUp = 0f
+            if (a.trick == null) {
+                a.state = "idle"
+                a.timer = 1f + rnd.nextFloat() * 2.5f
+                a.trickAt = max(a.trickAt, 14f + rnd.nextFloat() * 20f)
+            }
+        }
+    }
+
+    private fun updateEvent(dt: Float) {
+        val ev = evCur
+        if (ev == null) {
+            evNextIn -= dt
+            if (evNextIn <= 0) {
+                when {
+                    animals.any { it.trick != null } -> evNextIn = 3f
+                    envDarkness() > 0.65f && rnd.nextFloat() < 0.65f ->
+                        evNextIn = 35f + rnd.nextFloat() * 35f
+                    else -> {
+                        val types = eventDurs.keys.filter { type ->
+                            type != evLast &&
+                                !(weatherW("rain") > 0.5f && (type == "picnic" || type == "race"))
+                        }
+                        startEvent(types[rnd.nextInt(types.size)])
+                    }
+                }
+            }
+            return
+        }
+        ev.t += dt
+        if (ev.t >= ev.dur) { endEvent(); return }
+        if ((ev.type == "picnic" || ev.type == "race") && weatherW("rain") > 0.65f) {
+            endEvent(); return
+        }
+        when (ev.type) {
+            "picnic" -> {
+                if (ev.t >= ev.nextTrickAt && ev.t < ev.dur - 5f) {
+                    ev.nextTrickAt = ev.t + 4.5f
+                    for (k in animals.indices) {
+                        val a = animals[(ev.turn + k) % animals.size]
+                        if (a.trick == null) {
+                            ev.turn = (ev.turn + k + 1) % animals.size
+                            val moves = pleasant[a.id]!!
+                            startTrick(a, moves[rnd.nextInt(moves.size)])
+                            break
+                        }
+                    }
+                }
+            }
+            "parade" -> ev.angle += dt * 0.24f * ev.dir
+            "chase" -> {
+                val alex = byId("alex"); val steve = byId("steve")
+                val d = hypot(alex.x - steve.x, (alex.y - steve.y) / 0.45f)
+                if (d < baseW * 0.5f && ev.t > ev.burstUntil) {
+                    ev.burstUntil = ev.t + 1.6f
+                    ev.waypoint = floatArrayOf(
+                        if (alex.x < W / 2) 0.82f else 0.18f,
+                        0.2f + rnd.nextFloat() * 0.65f
+                    )
+                }
+            }
+            "nap" -> {
+                if (ev.t >= ev.dur - 4.5f && !ev.woke) {
+                    ev.woke = true
+                    val cat = byId("cat"); val alex = byId("alex")
+                    if (cat.trick == null) startTrick(cat, 6)
+                    if (alex.trick == null) startTrick(alex, 0)
+                }
+            }
+            "race" -> {
+                if (ev.phase == "lineup") {
+                    val ready = animals.all { a ->
+                        abs(a.x - fx(0.13f)) < baseW * 0.35f &&
+                            abs(a.y - fy(ev.lanes[a.id] ?: 0.5f)) < baseW * 0.2f
+                    }
+                    if (ready || ev.t > 9f) ev.phase = "run"
+                }
+            }
+        }
+    }
+
+    // ---------- gerakan bersama ----------
+    private fun steerHeading(a: Animal, dt: Float, rate: Float) {
+        val steer = min(1f, dt * rate)
+        a.hx += (a.thx - a.hx) * steer
+        a.hy += (a.thy - a.hy) * steer
+        val hl = hypot(a.hx, a.hy).let { if (it == 0f) 1f else it }
+        a.hx /= hl; a.hy /= hl
+    }
+
+    private fun faceDir(a: Animal, hx: Float, hy: Float, dt: Float) {
+        val hl = hypot(hx, hy).let { if (it == 0f) 1f else it }
+        a.thx = hx / hl; a.thy = hy / hl
+        steerHeading(a, dt, 2.6f)
+    }
+
+    private fun facePoint(a: Animal, x: Float, y: Float, dt: Float) =
+        faceDir(a, x - a.x, (y - a.y) / 0.45f, dt)
+
+    private fun rest(a: Animal, state: String, dt: Float) {
+        a.state = state
+        a.speedNow += (0f - a.speedNow) * min(1f, dt * 5f)
+        steerHeading(a, dt, 2.6f)
+    }
+
+    private fun moveToward(
+        a: Animal, x: Float, y: Float, dt: Float, speedK: Float, arriveR: Float
+    ): Float {
+        val dx = x - a.x
+        val dyWorld = (y - a.y) / 0.45f
+        val dist = hypot(dx, dyWorld)
+        if (dist <= arriveR) {
+            a.speedNow += (0f - a.speedNow) * min(1f, dt * 5f)
+            return dist
+        }
+        a.state = "walk"
+        a.thx = dx / dist; a.thy = dyWorld / dist
+        steerHeading(a, dt, if (speedK > 1.15f) 6.6f else 5.2f)
+        val calm = if (reduced) 0.7f else 1f
+        val ease = 0.45f + 0.55f * min(1f, dist / (baseW * 0.8f))
+        val target = baseW * a.def.speed * 0.75f * calm *
+            depthScale(a.y) * speedK * ease * envSpeedK()
+        a.speedNow += (target - a.speedNow) * min(1f, dt * 3.5f)
+        a.x += a.hx * a.speedNow * dt
+        a.y += a.hy * a.speedNow * 0.45f * dt
+        val margin = baseW * 0.16f
+        a.x = a.x.coerceIn(margin, max(margin, W - margin))
+        a.y = a.y.coerceIn(fieldTop, fieldBottom)
+        a.walkPhase += dt * a.speedNow / max(30f, baseW * depthScale(a.y)) * 7.5f
+        return dist
+    }
+
+    private fun controlAnimal(a: Animal, dt: Float) {
+        val ev = evCur ?: return
+        a.leanAmt = 0f; a.eyeK = 1f; a.lookUp = 0f
+        val side = if (a.hx >= 0) 1f else -1f
+        when (ev.type) {
+            "picnic" -> {
+                val ang = ev.angles[a.id] ?: 0f
+                val rx = min(W * 0.36f, baseW * 1.15f)
+                val sx = fx(0.5f) + cos(ang) * rx
+                val sy = fy(0.52f) + sin(ang) * rx * 0.45f
+                if (moveToward(a, sx, sy, dt, 0.95f, 14f) <= 14f) {
+                    rest(a, "sit", dt)
+                    facePoint(a, fx(0.5f), fy(0.52f), dt)
+                }
+            }
+            "parade" -> {
+                val idx = ev.order.indexOf(a.id)
+                if (idx == 0) {
+                    val px = fx(0.5f + 0.36f * cos(ev.angle))
+                    val py = fy(0.52f + 0.36f * sin(ev.angle))
+                    moveToward(a, px, py, dt, 0.85f, 8f)
+                } else {
+                    val ahead = byId(ev.order[idx - 1])
+                    val spacing = baseW * 0.5f * depthScale(ahead.y)
+                    moveToward(
+                        a, ahead.x - ahead.hx * spacing,
+                        ahead.y - ahead.hy * spacing * 0.45f, dt, 1.18f, 10f
+                    )
+                }
+            }
+            "chase" -> {
+                val ci = ev.order.indexOf(a.id)
+                if (ci == 0) {
+                    val burst = if (ev.t < ev.burstUntil) 1.35f else 1.12f
+                    if (moveToward(a, fx(ev.waypoint[0]), fy(ev.waypoint[1]), dt, burst, 16f) <= 16f) {
+                        ev.waypoint = floatArrayOf(
+                            0.12f + rnd.nextFloat() * 0.76f,
+                            0.18f + rnd.nextFloat() * 0.68f
+                        )
+                    }
+                } else {
+                    val prey = byId(ev.order[ci - 1])
+                    val speedK = when (a.id) {
+                        "villager" -> 0.95f; "steve" -> 1.18f; else -> 1.12f
+                    }
+                    moveToward(a, prey.x, prey.y, dt, speedK, baseW * 0.3f)
+                }
+            }
+            "nap" -> {
+                val off = ev.slots[a.id] ?: floatArrayOf(0f, 0f)
+                val nx = fx(ev.center[0]) + off[0] * baseW * 0.55f
+                val ny = fy(ev.center[1]) + off[1] * baseW * 0.28f
+                if (ev.t < ev.dur - 4.5f) {
+                    if (moveToward(a, nx, ny, dt, 0.9f, 14f) <= 14f) {
+                        rest(a, "sleep", dt)
+                        faceDir(a, side * 0.8f, 0.35f, dt)
+                    }
+                } else {
+                    rest(a, "sit", dt)
+                    faceDir(a, side * 0.4f, 0.9f, dt)
+                }
+            }
+            "race" -> {
+                val laneY = fy(ev.lanes[a.id] ?: 0.5f)
+                when {
+                    ev.phase == "lineup" -> {
+                        if (moveToward(a, fx(0.13f), laneY, dt, 1f, 12f) <= 12f) {
+                            rest(a, "idle", dt)
+                            faceDir(a, 1f, 0f, dt)
+                        }
+                    }
+                    a.id !in ev.finished -> {
+                        moveToward(a, fx(0.87f), laneY, dt, 1.28f * (ev.factor[a.id] ?: 1f), 8f)
+                        if (a.x >= fx(0.85f)) {
+                            ev.finished.add(a.id)
+                            if (ev.winner == null) {
+                                ev.winner = a.id
+                                val moves = pleasant[a.id]!!
+                                startTrick(a, moves[rnd.nextInt(moves.size)])
+                            }
+                        }
+                    }
+                    else -> {
+                        rest(a, "sit", dt)
+                        faceDir(a, side * 0.4f, 0.9f, dt)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun updateAnimal(a: Animal, dt: Float) {
+        if (evCur == null) {
+            val gust = 0.55f + 0.45f * sin(env.clock * 1.7f + a.phase * 2f)
+            a.leanAmt = 0.24f * weatherW("windy") * gust
+            a.eyeK = 1f - 0.5f * weatherW("windy") * gust - 0.22f * precipW()
+            a.lookUp = if (env.rainbow > 0) 0.85f else 0f
+            if (a.id == "alex" && butterflyAlpha() > 0.4f &&
+                (a.state == "idle" || a.state == "sit")
+            ) a.lookUp = 0.7f
+        }
+        when {
+            a.trick != null -> updateTrick(a, dt)
+            evCur != null -> controlAnimal(a, dt)
+            else -> {
+                a.trickAt -= dt
+                if (a.trickAt <= 0) {
+                    val busy = animals.count { it.trick != null }
+                    if ((a.state == "idle" || a.state == "sit") && busy < 2) {
+                        randomTrick(a)
+                    } else {
+                        a.trickAt = 3f + rnd.nextFloat() * 5f
+                    }
+                }
+                a.timer -= dt
+                if (a.timer <= 0 && a.trick == null) pickState(a)
+            }
+        }
+
+        val calm = if (reduced) 0.7f else 1f
+        if (a.trick == null && evCur == null && a.state == "walk") {
+            val dx = a.tx - a.x
+            val dyWorld = (a.ty - a.y) / 0.45f
+            val dist = hypot(dx, dyWorld)
+            if (dist < 14f) {
+                a.speedNow = 0f
+                pickState(a)
+            } else {
+                var dhx = dx / dist; var dhy = dyWorld / dist
+                for (o in animals) {
+                    if (o === a) continue
+                    val ox = a.x - o.x; val oy = (a.y - o.y) / 0.45f
+                    val od = hypot(ox, oy)
+                    val near = baseW * depthScale(a.y) * 0.85f
+                    if (od > 0.001f && od < near) {
+                        val push = (near - od) / near * 0.8f
+                        dhx += (ox / od) * push
+                        dhy += (oy / od) * push
+                    }
+                }
+                val dl = hypot(dhx, dhy).let { if (it == 0f) 1f else it }
+                a.thx = dhx / dl; a.thy = dhy / dl
+                steerHeading(a, dt, if (a.id == "alex") 6.8f else 5.2f)
+                val baseSpeed = baseW * a.def.speed * 0.75f
+                val ease = min(1f, dist / (baseW * 0.9f))
+                val targetSpeed = baseSpeed * calm * depthScale(a.y) *
+                    (0.55f + 0.45f * ease) * envSpeedK()
+                a.speedNow += (targetSpeed - a.speedNow) * min(1f, dt * 3.5f)
+                a.x += a.hx * a.speedNow * dt
+                a.y += a.hy * a.speedNow * 0.45f * dt
+                val margin = baseW * 0.16f
+                a.x = a.x.coerceIn(margin, max(margin, W - margin))
+                a.y = a.y.coerceIn(fieldTop, fieldBottom)
+                a.walkPhase += dt * a.speedNow /
+                    max(30f, baseW * depthScale(a.y)) * 7.5f
+            }
+        } else if (a.trick == null && evCur == null) {
+            a.speedNow += (0f - a.speedNow) * min(1f, dt * 5f)
+            steerHeading(a, dt, 0.9f)
+        }
+
+        val sitTarget = when {
+            a.trick != null -> 0f
+            a.state == "sit" -> 1f
+            a.state == "sleep" -> 0.85f
+            else -> 0f
+        }
+        a.sitAmt += (sitTarget - a.sitAmt) * min(1f, dt * 2.6f)
+
+        a.grazeAt -= dt
+        if (a.grazeAt <= 0) {
+            a.graze = if (evCur == null && (a.state == "idle" || a.state == "sit") &&
+                rnd.nextFloat() < 0.7f
+            ) 1.6f + rnd.nextFloat() * 1.6f else 0f
+            a.grazeAt = 3.5f + rnd.nextFloat() * 6f
+        }
+        if (a.graze > 0) a.graze -= dt
+
+        val s = depthScale(a.y) * a.def.sizeK
+        var hop = 0f
+        if (a.trick == null && a.state == "walk" && a.speedNow > 6f) {
+            hop = if (a.id == "alex") abs(sin(a.walkPhase)) * baseW * 0.10f
+            else abs(cos(a.walkPhase)) * baseW * 0.016f
+        }
+        a.lift = hop * s * if (reduced) 0.5f else 1f
+    }
+
+    // ---------- render sprite 45 fps kualitas penuh ----------
+    private var ppAccum = 1f
+    private var elapsed = 0f
+
+    private fun eyeOpen(a: Animal, dt: Float): Float {
+        a.blinkAt -= dt
+        if (a.blinkAt <= 0) {
+            a.blinkT = 0.13f
+            a.blinkAt = 2.3f + rnd.nextFloat() * 2.4f
+        }
+        if (a.blinkT > 0) {
+            a.blinkT -= dt
+            return 0.05f
+        }
+        return 1f
+    }
+
+    private fun updatePets(t: Float, dt: Float) {
+        ppAccum += dt
+        val interval = 1f / 45f
+        if (ppAccum < interval) return
+        val stepDt = ppAccum
+        ppAccum = min(ppAccum - interval, interval)
+        val scale = max(52f, min(220f, baseW * 1.15f * min(density, 2f) / 2.5f))
+        for (a in animals) {
+            var aux = 0f
+            val mode = when {
+                a.trick != null -> a.trick!!.mode
+                a.state == "walk" && a.speedNow > 6f -> { aux = a.walkPhase; MODE_WALK }
+                a.state == "sleep" -> MODE_SLEEP
+                else -> MODE_IDLE
+            }
+            val headYaw = if (a.trick != null || a.state == "sleep") 0f
+                else sin(t * 0.45f + a.phase) * if (a.lookUp > 0) 0.12f else 0.32f
+            val headPitch = when {
+                a.trick == null && a.lookUp > 0 && a.state != "sleep" -> 0.38f * a.lookUp
+                a.trick == null && a.graze > 0 && a.state != "walk" && a.state != "sleep" -> -0.42f
+                a.trick == null && a.state == "sit" -> 0.06f
+                else -> 0f
+            }
+            val eye = if (a.trick == null && a.state == "sleep") 0.05f
+                else eyeOpen(a, stepDt) * a.eyeK
+            val petScale = if (a.id == "cat") max(44f, scale * 0.72f) else scale
+            a.buffer.clear()
+            val packed = Pitterpat.render(
+                a.def.idx, petScale, mode, t + a.phase,
+                atan2(-a.hy, a.hx), a.sitAmt,
+                if (mode == MODE_WALK) 0.06f else a.leanAmt,
+                headYaw, headPitch, eye, aux, stepDt, a.buffer
+            )
+            if (packed != 0) {
+                val w = packed shr 16
+                val h = packed and 0xFFFF
+                var bmp = a.sprite
+                if (bmp == null || bmp.width != w || bmp.height != h) {
+                    bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                    a.sprite = bmp
+                }
+                a.buffer.position(0)
+                bmp.copyPixelsFromBuffer(a.buffer)
+            }
+            a.drift = if (a.trick != null) Pitterpat.drift(a.def.idx) else 0f
+        }
+    }
+
+    // ---------- paint event ----------
+    private fun paintEventGround(c: Canvas, ev: Event) {
+        val t = ev.t
+        if (ev.type == "picnic") {
+            val grow = envelope(t, ev.dur, 1.6f, 1.6f)
+            val pcx = fx(0.5f); val pcy = fy(0.52f)
+            val prx = min(W * 0.3f, baseW * 0.92f) * (0.6f + 0.4f * grow)
+            val pry = prx * 0.45f
+            c.save()
+            val clip = Path()
+            clip.addOval(RectF(pcx - prx, pcy - pry, pcx + prx, pcy + pry), Path.Direction.CW)
+            c.clipPath(clip)
+            val cell = prx / 4f
+            for (gx in -4 until 4) {
+                for (gy in -3 until 3) {
+                    paint.color = if ((gx + gy) % 2 == 0) hex("#fff6ea") else hex("#f3a8b8")
+                    paint.alpha = (grow * 255).roundToInt()
+                    c.drawRect(
+                        pcx + gx * cell, pcy + gy * cell * 0.55f,
+                        pcx + (gx + 1) * cell + 1f, pcy + (gy + 1) * cell * 0.55f + 1f, paint
+                    )
+                }
+            }
+            val snacks = arrayOf(
+                floatArrayOf(-0.3f, -0.1f), floatArrayOf(0.05f, 0.15f),
+                floatArrayOf(0.35f, -0.05f), floatArrayOf(-0.05f, -0.3f)
+            )
+            val snackColors = arrayOf("#f6c453", "#e8836b", "#a7d7a0", "#f3a8b8")
+            snacks.forEachIndexed { i, s ->
+                paint.color = hex(snackColors[i])
+                paint.alpha = (grow * 255).roundToInt()
+                val sx = pcx + s[0] * prx; val sy = pcy + s[1] * pry * 2f
+                c.drawOval(
+                    RectF(sx - baseW * 0.045f, sy - baseW * 0.032f,
+                        sx + baseW * 0.045f, sy + baseW * 0.032f), paint
+                )
+            }
+            c.restore()
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = 2f
+            paint.color = hex("#e58aa0")
+            paint.alpha = (grow * 0.5f * 255).roundToInt()
+            c.drawOval(RectF(pcx - prx, pcy - pry, pcx + prx, pcy + pry), paint)
+            paint.style = Paint.Style.FILL
+            paint.alpha = 255
+        } else if (ev.type == "race") {
+            val laneAlpha = envelope(t, ev.dur, 1.2f, 1.2f)
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = 2f
+            paint.color = rgba(255, 255, 255, 0.55f * laneAlpha)
+            paint.pathEffect = android.graphics.DashPathEffect(floatArrayOf(8f, 8f), 0f)
+            for (a in animals) {
+                val ly = fy(ev.lanes[a.id] ?: 0.5f) + baseW * 0.06f
+                c.drawLine(fx(0.08f), ly, fx(0.92f), ly, paint)
+            }
+            paint.pathEffect = null
+            paint.style = Paint.Style.FILL
+            val bandX = fx(0.86f)
+            val bandW = max(10f, baseW * 0.09f)
+            val sq = bandW / 2f
+            var row = 0
+            while (row * sq < H) {
+                for (col in 0 until 2) {
+                    paint.color = if ((row + col) % 2 == 0)
+                        rgba(255, 255, 255, 0.75f * laneAlpha)
+                    else rgba(70, 90, 80, 0.55f * laneAlpha)
+                    c.drawRect(bandX + col * sq, row * sq,
+                        bandX + (col + 1) * sq, (row + 1) * sq, paint)
+                }
+                row++
+            }
+        }
+        if (ev.type == "chase" || ev.type == "race") {
+            for (a in animals) {
+                if (a.speedNow < 40f) continue
+                paint.color = rgba(240, 246, 220, 0.35f)
+                val cx = a.x - a.hx * baseW * 0.22f
+                c.drawOval(
+                    RectF(cx - baseW * 0.13f, a.y + 2f - baseW * 0.045f,
+                        cx + baseW * 0.13f, a.y + 2f + baseW * 0.045f), paint
+                )
+            }
+        }
+    }
+
+    private fun paintEventFront(c: Canvas, ev: Event) {
+        if (ev.type != "nap") return
+        val t = ev.t
+        paint.textAlign = Paint.Align.CENTER
+        paint.typeface = android.graphics.Typeface.create(
+            android.graphics.Typeface.SANS_SERIF, android.graphics.Typeface.BOLD
+        )
+        for (a in animals) {
+            if (a.state != "sleep" || a.trick != null) continue
+            val s = depthScale(a.y) * a.def.sizeK
+            for (z in 0 until 3) {
+                val cycle = (t * 0.32f + a.phase + z / 3f) % 1f
+                paint.color = hex("#6d8a76")
+                paint.alpha = ((1 - cycle) * 0.75f * 255).roundToInt()
+                paint.textSize = (11f + cycle * 11f) * max(0.7f, s)
+                c.drawText(
+                    "z",
+                    a.x + baseW * s * 0.24f + cycle * 14f,
+                    a.y - baseW * s * 0.62f - cycle * 34f, paint
+                )
+            }
+        }
+        paint.alpha = 255
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        if (W <= 0f) return
+        backdrop?.let { canvas.drawBitmap(it, 0f, 0f, null) }
+        canvas.save()
+        canvas.scale(density, density)
+        paintEnvGround(canvas)
+        evCur?.let { paintEventGround(canvas, it) }
+        val order = animals.sortedBy { it.y }
+        for (a in order) {
+            val s = depthScale(a.y) * a.def.sizeK
+            val w = baseW * s
+            val h = w * 2.35f / 2.5f
+            val shadowK = 1f - min(0.35f, a.lift / max(40f, baseW) * 1.6f)
+            val shRx = w * 0.24f * shadowK
+            val shRy = w * 0.068f * shadowK
+            val shCy = a.y + h * 0.015f
+            canvas.save()
+            canvas.translate(a.x, shCy)
+            canvas.scale(1f, shRy / shRx)
+            paint.shader = RadialGradient(
+                0f, 0f, shRx,
+                intArrayOf(rgba(61, 122, 74, 0.26f), rgba(61, 122, 74, 0.195f),
+                    rgba(61, 122, 74, 0f)),
+                floatArrayOf(0f, 0.65f, 1f), Shader.TileMode.CLAMP
+            )
+            canvas.drawCircle(0f, 0f, shRx, paint)
+            paint.shader = null
+            canvas.restore()
+            val bmp = a.sprite ?: continue
+            canvas.drawBitmap(
+                bmp, null,
+                RectF(a.x - w / 2, a.y - h * 0.74f - a.lift, a.x + w / 2,
+                    a.y - h * 0.74f - a.lift + h),
+                paint
+            )
+        }
+        paintEnvFront(canvas)
+        evCur?.let { paintEventFront(canvas, it) }
+        canvas.restore()
+    }
+
+    // ---------- ketuk: trick langsung, tanpa toast ----------
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (event.action == MotionEvent.ACTION_DOWN) {
+            val px = event.x / density
+            val py = event.y / density
+            if (evCur == null) {
+                val order = animals.sortedByDescending { it.y }
+                for (a in order) {
+                    val s = depthScale(a.y) * a.def.sizeK
+                    val w = baseW * s
+                    val h = w * 2.35f / 2.5f
+                    val cx = a.x
+                    val cy = a.y - h * 0.34f - a.lift
+                    if (hypot(px - cx, (py - cy) * 1.15f) < w * 0.36f) {
+                        randomTrick(a)
+                        break
+                    }
+                }
+            }
+            return true
+        }
+        return super.onTouchEvent(event)
+    }
+
+    // ---------- loop ----------
+    private var running = false
+    private var lastNanos = 0L
+
+    fun resume() {
+        if (running) return
+        running = true
+        lastNanos = 0L
+        Choreographer.getInstance().postFrameCallback(this)
+    }
+
+    fun pause() {
+        running = false
+        Choreographer.getInstance().removeFrameCallback(this)
+    }
+
+    override fun doFrame(frameTimeNanos: Long) {
+        if (!running) return
+        Choreographer.getInstance().postFrameCallback(this)
+        if (lastNanos == 0L) {
+            lastNanos = frameTimeNanos
+            return
+        }
+        val dt = min((frameTimeNanos - lastNanos) / 1e9f, 0.25f)
+        lastNanos = frameTimeNanos
+        elapsed += dt
+        val steps = max(1, ceil(dt / (1f / 60f)).toInt())
+        val stepDt = dt / steps
+        repeat(steps) {
+            updateEnv(stepDt)
+            updateEvent(stepDt)
+            for (a in animals) updateAnimal(a, stepDt)
+        }
+        updatePets(elapsed, dt)
+        invalidate()
+    }
+
+    /** Buat verifikasi/test: paksa event + baca keadaan. */
+    fun debugForceEvent(type: String) {
+        if (type !in eventDurs) return
+        for (a in animals) { a.trick = null; a.drift = 0f }
+        startEvent(type)
+    }
+
+    fun debugSnapshot(): String {
+        val head = "env:${env.season}/${env.weather}@${"%.1f".format(env.hour)}h " +
+            "dark${"%.2f".format(envDarkness())} | event:" +
+            (evCur?.let { "${it.type}@${"%.1f".format(it.t)}s" }
+                ?: "none(next ${evNextIn.roundToInt()}s)") + " | "
+        return head + animals.joinToString(" | ") { a ->
+            "${a.id}:${a.trick?.let { "trick/${it.mode}" } ?: a.state} " +
+                "(${a.x.roundToInt()},${a.y.roundToInt()}) spd ${a.speedNow.roundToInt()}"
+        }
+    }
+}

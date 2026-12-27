@@ -1,0 +1,20 @@
+[package]
+name = "pawfield-pitterpat"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+pitterpat-core = { path = "../vendor/pitterpat-core" }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[workspace]
