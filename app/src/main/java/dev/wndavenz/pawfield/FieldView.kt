@@ -33,8 +33,8 @@ import kotlin.random.Random
  * Ladang Hewan native: port setia dr Space ladang-hewan (ALL PASS
  * di device). Koordinat kerja = dp (px CSS di Space), canvas
  * diskala density pas gambar. Hewan dirender mesin asli Pitterpat
- * lewat JNI di 45 fps kualitas penuh, adaptif mati atas pilihan
- * pemilik. Tanpa toast, tanpa teleport.
+ * lewat JNI kualitas penuh di fps pilihan pemilik (30/45/60,
+ * default 45), adaptif mati. Tanpa toast, tanpa teleport.
  */
 class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
 
@@ -1278,10 +1278,21 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
         return 1f
     }
 
+    /** Laju render sprite pilihan pemilik (30/45/60, default 45). */
+    var spriteFps: Int = FpsSetting.DEFAULT
+        set(value) {
+            field = FpsSetting.validate(value)
+        }
+
+    /** Jumlah render sprite beneran jalan, buat verifikasi laju. */
+    var spriteRenderCount: Long = 0
+        private set
+
     private fun updatePets(t: Float, dt: Float) {
         ppAccum += dt
-        val interval = 1f / 45f
+        val interval = FpsSetting.intervalSeconds(spriteFps)
         if (ppAccum < interval) return
+        spriteRenderCount++
         val stepDt = ppAccum
         ppAccum = min(ppAccum - interval, interval)
         val scale = max(52f, min(220f, baseW * 1.15f * min(density, 2f) / 2.5f))
@@ -1551,7 +1562,8 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
     }
 
     fun debugSnapshot(): String {
-        val head = "env:${env.season}/${env.weather}@${"%.1f".format(env.hour)}h " +
+        val head = "fps:$spriteFps renders:$spriteRenderCount " +
+            "env:${env.season}/${env.weather}@${"%.1f".format(env.hour)}h " +
             "dark${"%.2f".format(envDarkness())} | event:" +
             (evCur?.let { "${it.type}@${"%.1f".format(it.t)}s" }
                 ?: "none(next ${evNextIn.roundToInt()}s)") + " | "

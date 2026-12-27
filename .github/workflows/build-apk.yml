@@ -82,6 +82,9 @@ jobs:
           export ANDROID_NDK_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/ndk/$NDK_VERSION"
           ./native/build-native.sh
 
+      - name: Unit tests
+        run: ./gradlew :app:testDebugUnitTest --stacktrace
+
       - name: Build release APK (R8 minified, debug signing for testing)
         run: ./gradlew :app:assembleRelease --stacktrace
 
