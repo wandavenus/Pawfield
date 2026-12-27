@@ -35,6 +35,13 @@ class MainActivity : Activity() {
             prefs.getInt(FpsSetting.PREF_KEY, FpsSetting.DEFAULT)
         )
         val root = FrameLayout(this)
+        // Opt-out Force Dark buat seluruh pohon view (pill kredit,
+        // gear, panel): inversi mode malam sistem/MIUI ngubah
+        // warna pastel jd gelap + outline sprite jd putih di
+        // Mi 9T pemilik. Tema v29 + FieldView jg opt-out.
+        if (android.os.Build.VERSION.SDK_INT >= 29) {
+            root.isForceDarkAllowed = false
+        }
         root.addView(field, FrameLayout.LayoutParams(-1, -1))
 
         // Atribusi GPL: kecil melayang di pojok, ketuk buat lisensi penuh.

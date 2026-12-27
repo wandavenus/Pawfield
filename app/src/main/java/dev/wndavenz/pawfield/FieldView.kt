@@ -47,10 +47,8 @@ internal fun spriteRenderScale(destWidthPx: Float, cap: Float): Float {
 
 /**
  * Gabungan dua rect translucent berurutan (dim cuaca lalu tint
- * waktu) jd satu warna ARGB yg hasil composite-nya sama persis.
- * Sejak 1.4 ladang diraster software (HW acceleration mati di
- * manifest, outline putih jalur HWUI/OpenGL Mi 9T), tiap pass
- * full-screen itu kerja CPU beneran, jd pass redundan dibuang.
+ * waktu) jd satu warna ARGB yg hasil composite-nya sama persis,
+ * satu pass full-screen lbh sedikit tiap frame.
  * Warna masuk format 0xAARRGGBB hasil rgba()/Color.argb.
  */
 internal fun compositeOverlay(bottom: Int, top: Int): Int {
@@ -98,10 +96,10 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
     private val rnd = Random.Default
 
     // Gradient radial gede (bayangan awan, kabut, petak salju)
-    // di-pre-render sekali jd bitmap, digambar diskala: di raster
-    // software, shader gradient dievaluasi CPU per pixel di area
-    // seluas itu mahal, bitmap blend jauh lbh murah. Alpha puncak
-    // dibakar di bitmap, bobot cuaca/musim lewat paint.alpha.
+    // di-pre-render sekali jd bitmap, digambar diskala: blend
+    // bitmap lbh murah dr evaluasi shader per pixel di area
+    // seluas itu. Alpha puncak dibakar di bitmap, bobot
+    // cuaca/musim lewat paint.alpha.
     private val gradientPaint = Paint(Paint.FILTER_BITMAP_FLAG)
 
     private fun radialBitmap(r: Int, g: Int, b: Int, peakAlpha: Float): Bitmap {
@@ -289,6 +287,13 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
     private val animals: List<Animal> = defs.mapIndexed { i, d -> Animal(d, i) }
 
     init {
+        // Force Dark (mode malam sistem/MIUI) nginvert warna di
+        // jalur HWUI: outline ink gelap jd putih pas hewan ngadep
+        // belakang, daun/bunga/pill ikut keinvert (Mi 9T pemilik,
+        // dibuktiin di device 2026-12-28). Ladang punya siklus
+        // siang/malam sendiri, jd opt-out total. Tema v29 jg
+        // forceDarkAllowed=false, ini lapis keduanya.
+        if (android.os.Build.VERSION.SDK_INT >= 29) isForceDarkAllowed = false
         animals[4].state = "sleep"
         animals[4].timer = 14f
         animals[4].sitAmt = 0.85f
@@ -733,7 +738,7 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
             }
         }
         // Dim cuaca + tint waktu digabung satu rect (hasil sama,
-        // satu pass full-screen lbh sedikit di raster software).
+        // satu pass full-screen lbh sedikit tiap frame).
         val dimColor = if (dim > 0.005f) rgba(90, 110, 132, dim) else 0
         val tintColor = if (tint != null && tint[3] > 0.004f)
             rgba(tint[0].roundToInt(), tint[1].roundToInt(), tint[2].roundToInt(), tint[3])

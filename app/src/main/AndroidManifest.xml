@@ -5,17 +5,17 @@
         android:theme="@style/Theme.Pawfield"
         android:allowBackup="false"
         android:supportsRtl="true">
-        <!-- Hardware acceleration dimatikan sengaja (1.4): di Mi 9T
-             pemilik, outline sprite kebaca putih lewat jalur
-             HWUI/OpenGL walau pixel keluar mesin udh dijamin
-             ink-dark (enforce_ink_band 1.3, masi putih di device).
-             Raster software langsung ke buffer window ngebypass
-             jalur itu total; LAYER_TYPE_SOFTWARE/offscreen bitmap
-             tetap ngupload texture full-screen ke GPU tiap frame.
-             Scene-nya canvas 2D kecil, CPU sanggup. -->
+        <!-- Hardware acceleration TETAP nyala. Outline putih di
+             Mi 9T pemilik ternyata Force Dark HWUI/MIUI (mode malam
+             nyala): inversi warna non-linear di jalur GPU ngubah
+             outline ink gelap jd putih pas hewan ngadep belakang,
+             plus daun/bunga/pill ikut keinvert. Opt-out-nya
+             forceDarkAllowed=false (tema v29 + flag per-view),
+             dibuktiin di device 2026-12-28: outline balik gelap,
+             warna persis yg digambar. Software rendering ga
+             nyembuhin (inversi tetap jalan di layer software). -->
         <activity
             android:name=".MainActivity"
-            android:hardwareAccelerated="false"
             android:exported="true"
             android:configChanges="orientation|screenSize|keyboardHidden"
             android:screenOrientation="unspecified">

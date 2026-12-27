@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- forceDarkAllowed=false: ladang punya siklus siang/malam
+         sendiri, inversi Force Dark sistem/MIUI ga boleh ngutak-
+         atik warnanya (outline ink jd putih di Mi 9T pemilik,
+         dibuktiin di device 2026-12-28). Atribut ini API 29+,
+         makanya di values-v29; flag per-view jd lapis kedua. -->
+    <style name="Theme.Pawfield" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#b9e8b2</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:forceDarkAllowed">false</item>
+    </style>
+</resources>
