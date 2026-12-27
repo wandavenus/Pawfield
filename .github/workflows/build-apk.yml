@@ -29,11 +29,10 @@ jobs:
           targets: aarch64-linux-android
 
       - name: Build native engine (Pitterpat core, GPL v3)
-        env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/28.2.13676358
         run: |
           export RUSTUP_HOME="$HOME/.rustup"
           export CARGO_HOME="$HOME/.cargo"
+          export ANDROID_NDK_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/ndk/28.2.13676358"
           ./native/build-native.sh
 
       - name: Build release APK (R8 minified, debug signing for testing)

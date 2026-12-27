@@ -1,0 +1,9 @@
+{
+  global:
+    Java_dev_wndavenz_pawfield_Pitterpat_init;
+    Java_dev_wndavenz_pawfield_Pitterpat_render;
+    Java_dev_wndavenz_pawfield_Pitterpat_moveSeconds;
+    Java_dev_wndavenz_pawfield_Pitterpat_drift;
+  local:
+    *;
+};
