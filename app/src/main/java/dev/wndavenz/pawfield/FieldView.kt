@@ -89,6 +89,132 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
     private var backdrop: Bitmap? = null
     private var placed = false
 
+    // ---------- tracking camera (fokus hewan) ----------
+    // Pencet hewan: kamera zoom-in halus + ngikutin hewan itu
+    // selagi dia tetep beraktivitas biasa. Pencet layar di mana
+    // aja: zoom-out balik. Dialog info pet di MainActivity
+    // dengerin onFocusInfo.
+    private var focused: Animal? = null
+    private var camZoom = 1f
+    private var camCx = 0f
+    private var camCy = 0f
+
+    // Teken lama menuju fokus: hewan yg lg diteken + kapan
+    // mulai (detik elapsed). Lepas sblm 2 detik = batal.
+    private var pressAnimal: Animal? = null
+    private var pressStartElapsed = 0f
+    private var pressDownX = 0f
+    private var pressDownY = 0f
+
+    /** Info hewan terfokus buat dialog ngambang; null = ga fokus. */
+    data class PetInfo(
+        val id: String, val idx: Int, val displayName: String,
+        val species: String, val coat: String, val status: String,
+        val moves: Array<String>
+    )
+
+    var onFocusInfo: ((PetInfo?) -> Unit)? = null
+    private var lastFocusInfo: PetInfo? = null
+
+    private fun petInfo(a: Animal): PetInfo {
+        val status = when {
+            a.trick != null && a.lastMove in a.def.moves.indices ->
+                "lagi ${a.def.moves[a.lastMove].lowercase()}"
+            a.trick != null -> "lagi emote"
+            a.state == "walk" -> "lagi jalan-jalan"
+            a.state == "sit" -> "lagi duduk santai"
+            a.state == "sleep" -> "lagi tidur"
+            else -> "lagi santai di ladang"
+        }
+        return PetInfo(
+            a.id, a.def.idx, a.def.displayName, a.def.species,
+            a.def.coat, status, a.def.moves
+        )
+    }
+
+    private fun publishFocusInfo() {
+        val info = focused?.let { petInfo(it) }
+        if (info != lastFocusInfo) {
+            lastFocusInfo = info
+            onFocusInfo?.invoke(info)
+        }
+    }
+
+    /** Lepas fokus (zoom-out halus); dipake tap layar + tombol back. */
+    fun clearPetFocus() {
+        if (focused != null) {
+            focused = null
+            publishFocusInfo()
+        }
+    }
+
+    val hasPetFocus: Boolean get() = focused != null
+
+    /**
+     * Kamera gerak tiap frame: zoom + pusat di-smoothing ke
+     * hewan terfokus (yg tetep jalan/trick/event kek biasa),
+     * atw balik ke tampilan penuh klo ga fokus. Pusat diklem
+     * biar viewport ga keluar ladang.
+     */
+    private fun updateCamera(dt: Float) {
+        if (W <= 0f) return
+        if (camCx == 0f && camCy == 0f) { camCx = W / 2f; camCy = H / 2f }
+        // Teken lama nyampe 2 detik: fokus commit, zoom lanjut
+        // cepet tp halus dr posisi fase tahan.
+        val press = pressAnimal
+        if (press != null && focused == null &&
+            FocusCamera.holdCommitted(elapsed - pressStartElapsed)
+        ) {
+            focused = press
+            pressAnimal = null
+            publishFocusInfo()
+        }
+        val a = focused
+        val holding = if (a == null) pressAnimal else null
+        val subject = a ?: holding
+        var targetZoom = 1f
+        var targetCx = W / 2f
+        var targetCy = H / 2f
+        var zoomRate = 3.4f
+        if (subject != null) {
+            val s = depthScale(subject.y) * subject.def.sizeK
+            val w = baseW * s
+            val h = w * 2.35f / 2.5f
+            val focusZoom = FocusCamera.targetZoom(w, W)
+            targetZoom = if (holding != null) {
+                // Fase tahan: zoom pelan sbg tanda lg ngisi.
+                zoomRate = 6f
+                FocusCamera.holdZoom(focusZoom, elapsed - pressStartElapsed)
+            } else {
+                focusZoom
+            }
+            targetCx = subject.x
+            // Hewan ditaro agak di atas tengah biar dialog info
+            // pet di bawah ga nutupin dia.
+            targetCy = (subject.y - h * 0.34f - subject.lift) +
+                H * 0.09f / focusZoom
+            if (holding != null) {
+                // Pusat cm geser sebagian selama tahan, sisanya
+                // nyusul pas commit.
+                val p = FocusCamera.holdProgress(elapsed - pressStartElapsed)
+                targetCx = W / 2f + (targetCx - W / 2f) * p
+                targetCy = H / 2f + (targetCy - H / 2f) * p
+            }
+        }
+        // Balik normal (batal tahan atw keluar fokus) zoom-out
+        // pelan halus dr level yg sempet kecapai, bkn snap.
+        if (targetZoom == 1f && camZoom > 1f) zoomRate = 2.3f
+        camZoom = FocusCamera.smooth(camZoom, targetZoom, dt, zoomRate)
+        if (abs(camZoom - targetZoom) < 0.001f) camZoom = targetZoom
+        // Pusat ngikutin lbh cepet dr zoom biar hewan ga kabur
+        // keluar frame pas dia jalan kenceng (race/chase).
+        camCx = FocusCamera.smooth(camCx, targetCx, dt, 5.5f)
+        camCy = FocusCamera.smooth(camCy, targetCy, dt, 5.5f)
+        val clamped = FocusCamera.clampCenter(camCx, camCy, W, H, camZoom)
+        camCx = clamped[0]; camCy = clamped[1]
+        publishFocusInfo()
+    }
+
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     // Sprite digambar diskala (kedalaman): filter bitmap wajib biar
     // tepi outline ga aliasing/pucat pas downscale di GPU.
@@ -206,6 +332,7 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
         baseW = max(118f, min(300f, min(W * 0.42f, H * 0.34f)))
         fieldTop = min(H * 0.16f, baseW * 0.30f)
         fieldBottom = H * 0.985f
+        if (camZoom <= 1.01f) { camCx = W / 2f; camCy = H / 2f }
         paintBackdrop()
         if (!placed) {
             placeStarts(); placed = true
@@ -227,7 +354,9 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
         val id: String, val idx: Int, val sizeK: Float, val speed: Float,
         val startX: Float, val startY: Float, val hx: Float, val hy: Float,
         val wWalk: Float, val wIdle: Float, val wSit: Float, val wSleep: Float,
-        val moves: Array<String>
+        val moves: Array<String>,
+        // Buat dialog + screen info pet: nama tampil, spesies, coat.
+        val displayName: String, val species: String, val coat: String
     )
 
     class Trick(val mode: Int, val move: Int, var dur: Float, val chain: Int) {
@@ -267,22 +396,27 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
         Def("dudul", 0, 1f, 1f, 0.16f, 0.55f, 0.8f, 0.35f, 5f, 3f, 2.5f, 1f,
             arrayOf("Awoo", "Play bow", "Roll in something", "Follow a scent", "Dig",
                 "Shake off the snow", "Sleep nose under tail", "Bounce like a pup",
-                "Dig in and hide")),
+                "Dig in and hide"),
+            "Dudul", "Serigala", "silver"),
         Def("steve", 1, 1f, 1.12f, 0.72f, 0.34f, -0.85f, 0.3f, 6f, 3f, 2f, 0.7f,
             arrayOf("Pounce like a mouser", "Giggle", "Sniff around", "Roll about",
                 "Wrap up in its tail", "Scratch an ear", "Sleep under its tail",
-                "Do a happy dance", "Dig in and hide")),
+                "Do a happy dance", "Dig in and hide"),
+            "Steve", "Rubah", "ember"),
         Def("alex", 2, 1f, 1.35f, 0.86f, 0.72f, -0.7f, -0.45f, 7f, 2.5f, 2f, 0.5f,
             arrayOf("Binky", "Flop over", "Loaf", "Stand up and look", "Wash an ear",
-                "Thump", "Snooze stretched out", "Melt", "Dig in and hide")),
+                "Thump", "Snooze stretched out", "Melt", "Dig in and hide"),
+            "Alex", "Kelinci", "oat"),
         Def("villager", 3, 1f, 0.68f, 0.38f, 0.22f, 0.55f, 0.6f, 4f, 3f, 3.5f, 1.6f,
             arrayOf("Wear a yuzu", "Take a hot bath", "Chew", "Consider playing",
                 "Flop over", "Wiggle its ears", "Nod off", "Be at peace",
-                "Dive out of sight")),
+                "Dive out of sight"),
+            "Villager", "Kapibara", "river"),
         Def("cat", 4, 0.62f, 0.88f, 0.52f, 0.88f, -0.4f, 0.75f, 2.5f, 2f, 3f, 6f,
             arrayOf("Loaf", "Curl into a shrimp", "Make biscuits", "Curl up and sleep",
                 "Bat the cursor", "Wash its face", "Have a big stretch", "Purr",
-                "Hide in a box"))
+                "Hide in a box"),
+            "Cat", "Kucing", "ginger")
     )
     private val animals: List<Animal> = defs.mapIndexed { i, d -> Animal(d, i) }
 
@@ -1372,8 +1506,13 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
             val eye = if (a.trick == null && a.state == "sleep") 0.05f
                 else eyeOpen(a, stepDt) * a.eyeK
             val cap = if (a.id == "cat") max(44f, scale * 0.72f) else scale
-            val destWidthPx = baseW * depthScale(a.y) * a.def.sizeK * density
-            val petScale = spriteRenderScale(destWidthPx, cap)
+            // Pas kamera zoom fokus, sprite tampil lbh gede:
+            // render lbh tajam ngikutin zoom (cap mesin 320).
+            val destWidthPx = baseW * depthScale(a.y) * a.def.sizeK *
+                density * camZoom
+            val petScale = spriteRenderScale(
+                destWidthPx, min(320f, cap * max(1f, camZoom))
+            )
             a.buffer.clear()
             val packed = Pitterpat.render(
                 a.def.idx, petScale, mode, t + a.phase,
@@ -1513,9 +1652,16 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         if (W <= 0f) return
-        backdrop?.let { canvas.drawBitmap(it, 0f, 0f, null) }
         canvas.save()
         canvas.scale(density, density)
+        // Tracking camera: dunia digeser/diskala ke hewan
+        // terfokus. Zoom 1 + pusat tengah = tampilan biasa.
+        canvas.translate(W / 2f, H / 2f)
+        canvas.scale(camZoom, camZoom)
+        canvas.translate(-camCx, -camCy)
+        backdrop?.let {
+            canvas.drawBitmap(it, null, RectF(0f, 0f, W, H), spritePaint)
+        }
         paintEnvGround(canvas)
         evCur?.let { paintEventGround(canvas, it) }
         // Shared paint: shadow + sprite must not inherit a leftover
@@ -1544,32 +1690,62 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
             paint.shader = null
             canvas.restore()
             val bmp = a.sprite ?: continue
-            // Snap rect tujuan ke pixel device bulat: bitmap dirender
+            // Snap rect tujuan ke pixel device bulat (di ruang
+            // layar, sesudah transform kamera): bitmap dirender
             // ~1:1 sama tujuan (spriteRenderScale), jd sampling GPU
             // pas di tengah texel, ga nge-blur outline ink tipis ke
             // pixel transparan di sebelahnya (fringe pucat di device).
-            val leftPx = ((a.x - w / 2) * density).roundToInt()
-            val topPx = ((a.y - h * 0.74f - a.lift) * density).roundToInt()
-            val rightPx = ((a.x + w / 2) * density).roundToInt()
-            val bottomPx = ((a.y - h * 0.74f - a.lift + h) * density).roundToInt()
+            fun snapWorldX(wx: Float): Float {
+                val screenDp = (wx - camCx) * camZoom + W / 2f
+                val snapped = (screenDp * density).roundToInt() / density
+                return camCx + (snapped - W / 2f) / camZoom
+            }
+            fun snapWorldY(wy: Float): Float {
+                val screenDp = (wy - camCy) * camZoom + H / 2f
+                val snapped = (screenDp * density).roundToInt() / density
+                return camCy + (snapped - H / 2f) / camZoom
+            }
             canvas.drawBitmap(
                 bmp, null,
-                RectF(leftPx / density, topPx / density,
-                    rightPx / density, bottomPx / density),
+                RectF(
+                    snapWorldX(a.x - w / 2),
+                    snapWorldY(a.y - h * 0.74f - a.lift),
+                    snapWorldX(a.x + w / 2),
+                    snapWorldY(a.y - h * 0.74f - a.lift + h)
+                ),
                 spritePaint
             )
         }
-        paintEnvFront(canvas)
         evCur?.let { paintEventFront(canvas, it) }
+        canvas.restore()
+        // Lapisan depan lingkungan (tint waktu, hujan, kabut,
+        // kunang-kunang) di ruang layar: ga ikut zoom kamera.
+        canvas.save()
+        canvas.scale(density, density)
+        paintEnvFront(canvas)
         canvas.restore()
     }
 
-    // ---------- ketuk: trick langsung, tanpa toast ----------
+    // ---------- sentuh: ketuk trick, teken lama fokus ----------
+    // Spek pemilik 2026-12-28: ketuk singkat hewan = trick
+    // langsung kek sblmnya. Teken lama ±2 detik = kamera
+    // zoom-in fokus ngikutin dia (selama ditahan zoom pelan
+    // sbg tanda ngisi; lepas sblm 2 detik batal balik normal).
+    // Pas fokus, pencet layar di mana aja = keluar zoom.
+    // Tanpa toast.
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (event.action == MotionEvent.ACTION_DOWN) {
-            val px = event.x / density
-            val py = event.y / density
-            if (evCur == null) {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                if (focused != null) {
+                    clearPetFocus()
+                    return true
+                }
+                val world = FocusCamera.screenToWorld(
+                    event.x / density, event.y / density,
+                    camCx, camCy, W, H, camZoom
+                )
+                val px = world[0]
+                val py = world[1]
                 val order = animals.sortedByDescending { it.y }
                 for (a in order) {
                     val s = depthScale(a.y) * a.def.sizeK
@@ -1577,13 +1753,52 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
                     val h = w * 2.35f / 2.5f
                     val cx = a.x
                     val cy = a.y - h * 0.34f - a.lift
-                    if (hypot(px - cx, (py - cy) * 1.15f) < w * 0.36f) {
-                        randomTrick(a)
+                    if (hypot(px - cx, (py - cy) * 1.15f) < w * 0.38f) {
+                        pressAnimal = a
+                        pressStartElapsed = elapsed
+                        pressDownX = event.x / density
+                        pressDownY = event.y / density
                         break
                     }
                 }
+                return true
             }
-            return true
+            MotionEvent.ACTION_MOVE -> {
+                // Jari geser jauh dr titik teken = batalin tahan,
+                // kamera balik halus ke normal.
+                if (pressAnimal != null &&
+                    hypot(
+                        event.x / density - pressDownX,
+                        event.y / density - pressDownY
+                    ) > 56f
+                ) {
+                    pressAnimal = null
+                }
+                return true
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                val a = pressAnimal
+                pressAnimal = null
+                if (a != null && focused == null &&
+                    event.actionMasked == MotionEvent.ACTION_UP
+                ) {
+                    val held = elapsed - pressStartElapsed
+                    when (FocusCamera.releaseAction(held)) {
+                        FocusCamera.ReleaseAction.TRICK ->
+                            if (evCur == null) randomTrick(a)
+                        FocusCamera.ReleaseAction.COMMITTED -> {
+                            // Lepas persis sesudah 2 detik sblm
+                            // frame commit jalan: fokus tetep jadi.
+                            focused = a
+                            publishFocusInfo()
+                        }
+                        FocusCamera.ReleaseAction.CANCEL -> Unit
+                    }
+                    // CANCEL: ga ngapa-ngapain, kamera balik
+                    // halus sendiri di updateCamera.
+                }
+                return true
+            }
         }
         return super.onTouchEvent(event)
     }
@@ -1621,6 +1836,7 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
             updateEvent(stepDt)
             for (a in animals) updateAnimal(a, stepDt)
         }
+        updateCamera(dt)
         updatePets(elapsed, dt)
         invalidate()
     }
@@ -1634,6 +1850,7 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
 
     fun debugSnapshot(): String {
         val head = "fps:$spriteFps renders:$spriteRenderCount " +
+            "focus:${focused?.id ?: "none"} zoom${"%.2f".format(camZoom)} " +
             "env:${env.season}/${env.weather}@${"%.1f".format(env.hour)}h " +
             "dark${"%.2f".format(envDarkness())} | event:" +
             (evCur?.let { "${it.type}@${"%.1f".format(it.t)}s" }

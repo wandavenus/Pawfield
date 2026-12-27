@@ -1,0 +1,161 @@
+package dev.wndavenz.pawfield
+
+import kotlin.math.exp
+import kotlin.math.max
+import kotlin.math.min
+
+/**
+ * Logika kamera fokus (tracking camera, permintaan pemilik
+ * 2026-12-28): pencet hewan -> kamera zoom-in halus + ngikutin
+ * hewan itu selagi dia tetep beraktivitas biasa; pencet layar
+ * di mana aja -> zoom-out balik. Fungsi murni di sini biar
+ * bs di-unit-test tanpa Android.
+ *
+ * Koordinat dunia = dp ladang (sama kek FieldView). Kamera =
+ * pusat dunia ([cx], [cy]) + [zoom]; titik dunia (x, y) tampil
+ * di layar ((x - cx) * zoom + W/2, (y - cy) * zoom + H/2).
+ */
+object FocusCamera {
+    const val MIN_ZOOM = 1.55f
+    const val MAX_ZOOM = 2.6f
+
+    /** Lebar hewan terfokus yg ditargetkan, fraksi lebar layar. */
+    const val TARGET_WIDTH_FRACTION = 0.62f
+
+    /**
+     * Zoom tujuan buat hewan selebar [animalWidthDp] di layar
+     * selebar [screenWidthDp]: hewan gede di depan zoom-nya
+     * dikit, hewan kecil/jauh (cat) zoom-nya lbh dalem, selalu
+     * di dlm [MIN_ZOOM]..[MAX_ZOOM].
+     */
+    fun targetZoom(animalWidthDp: Float, screenWidthDp: Float): Float {
+        if (animalWidthDp <= 0f || screenWidthDp <= 0f) return MIN_ZOOM
+        val exact = TARGET_WIDTH_FRACTION * screenWidthDp / animalWidthDp
+        return exact.coerceIn(MIN_ZOOM, MAX_ZOOM)
+    }
+
+    /**
+     * Pusat kamera diklem biar viewport zoom ga pernah keluar
+     * ladang: tepi dunia selalu nutup layar, ga ada area kosong
+     * di luar backdrop. Zoom <= 1 = pusat layar persis.
+     */
+    fun clampCenter(
+        cx: Float, cy: Float, screenW: Float, screenH: Float, zoom: Float
+    ): FloatArray {
+        if (zoom <= 1f) return floatArrayOf(screenW / 2f, screenH / 2f)
+        val halfW = screenW / (2f * zoom)
+        val halfH = screenH / (2f * zoom)
+        return floatArrayOf(
+            cx.coerceIn(halfW, max(halfW, screenW - halfW)),
+            cy.coerceIn(halfH, max(halfH, screenH - halfH))
+        )
+    }
+
+    /**
+     * Smoothing eksponensial frame-rate independent: nilai
+     * mendekati target tanpa overshoot, [rate] per detik.
+     * Dipake buat zoom + pusat kamera biar geraknya halus dan
+     * hewan ga pernah snap/teleport di frame.
+     */
+    fun smooth(current: Float, target: Float, dt: Float, rate: Float): Float {
+        if (dt <= 0f) return current
+        val k = 1f - exp(-rate * dt)
+        return current + (target - current) * k
+    }
+
+    /** Titik layar (dp) -> titik dunia (dp) di kamera skrng. */
+    fun screenToWorld(
+        sx: Float, sy: Float, cx: Float, cy: Float,
+        screenW: Float, screenH: Float, zoom: Float
+    ): FloatArray {
+        val z = max(0.01f, zoom)
+        return floatArrayOf(
+            cx + (sx - screenW / 2f) / z,
+            cy + (sy - screenH / 2f) / z
+        )
+    }
+
+    // ---------- teken lama buat masuk fokus ----------
+    // Spek pemilik 2026-12-28: teken hewan ±2 detik -> zoom
+    // fokus. Selama ditahan kamera zoom pelan sbg tanda ngisi,
+    // pas 2 detik zoom cepet tp halus sampe fokus penuh.
+    // Lepas sblm 2 detik = batal balik normal. Ketuk singkat
+    // tetep trick langsung kek sblmnya.
+
+    /** Lama teken sampe fokus commit, detik. */
+    const val HOLD_SECONDS = 2f
+
+    /** Lepas lbh cepet dr ini = ketuk biasa (trick). */
+    const val TAP_SECONDS = 0.4f
+
+    /** Fraksi perjalanan zoom yg ditempuh selama fase tahan. */
+    const val HOLD_ZOOM_FRACTION = 0.38f
+
+    /** Progres tahan 0..1 dr lama teken. */
+    fun holdProgress(heldSeconds: Float): Float =
+        (heldSeconds / HOLD_SECONDS).coerceIn(0f, 1f)
+
+    fun holdCommitted(heldSeconds: Float): Boolean =
+        heldSeconds >= HOLD_SECONDS
+
+    /**
+     * Zoom selama fase tahan: dr 1 naik pelan ke
+     * [HOLD_ZOOM_FRACTION] perjalanan menuju [focusZoom],
+     * easing smoothstep biar awalnya lembut kerasa ngisi.
+     */
+    fun holdZoom(focusZoom: Float, heldSeconds: Float): Float {
+        val p = holdProgress(heldSeconds)
+        val eased = p * p * (3f - 2f * p)
+        return 1f + (focusZoom - 1f) * HOLD_ZOOM_FRACTION * eased
+    }
+
+    enum class ReleaseAction { TRICK, CANCEL, COMMITTED }
+
+    /** Lepas jari sesudah [heldSeconds]: trick, batal, atw udh commit. */
+    fun releaseAction(heldSeconds: Float): ReleaseAction = when {
+        heldSeconds >= HOLD_SECONDS -> ReleaseAction.COMMITTED
+        heldSeconds <= TAP_SECONDS -> ReleaseAction.TRICK
+        else -> ReleaseAction.CANCEL
+    }
+
+    /** Titik dunia (dp) -> titik layar (dp), kebalikan di atas. */
+    fun worldToScreen(
+        wx: Float, wy: Float, cx: Float, cy: Float,
+        screenW: Float, screenH: Float, zoom: Float
+    ): FloatArray = floatArrayOf(
+        (wx - cx) * zoom + screenW / 2f,
+        (wy - cy) * zoom + screenH / 2f
+    )
+}
+
+/**
+ * Gestur screen info pet: geser = muter sprite ngikutin jari,
+ * ketuk doang = emote. Murni biar bs di-unit-test.
+ */
+object PetGesture {
+    /** Radian yaw per dp geseran horizontal. */
+    const val YAW_PER_DP = 0.011f
+
+    /** Geser sejauh ini (dp) masi dihitung ketuk, bkn drag. */
+    const val TAP_SLOP_DP = 14f
+
+    /** Ketuk lbh lama dr ini (ms) bkn ketuk lagi. */
+    const val TAP_MAX_MS = 350L
+
+    fun yawAfterDrag(yaw: Float, dxDp: Float): Float = yaw + dxDp * YAW_PER_DP
+
+    fun isTap(dxDp: Float, dyDp: Float, durationMs: Long): Boolean =
+        durationMs <= TAP_MAX_MS &&
+            dxDp * dxDp + dyDp * dyDp <= TAP_SLOP_DP * TAP_SLOP_DP
+
+    /**
+     * Inersia abis jari lepas: kecepatan yaw (rad/detik) meluruh
+     * eksponensial, sprite berhenti di yaw terakhir, ga muter
+     * sendiri terus.
+     */
+    fun decayYawVelocity(velocity: Float, dt: Float): Float {
+        if (dt <= 0f) return velocity
+        val v = velocity * exp(-3.2f * dt)
+        return if (kotlin.math.abs(v) < 0.02f) 0f else v
+    }
+}

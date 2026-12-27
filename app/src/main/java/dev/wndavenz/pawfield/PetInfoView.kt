@@ -1,0 +1,367 @@
+package dev.wndavenz.pawfield
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.RadialGradient
+import android.graphics.RectF
+import android.graphics.Shader
+import android.view.Choreographer
+import android.view.MotionEvent
+import android.view.View
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.random.Random
+
+/**
+ * Screen info pet (permintaan pemilik 2026-12-28): sprite gede
+ * di tengah layar, diam di tempat ga jalan ke mana-mana.
+ * Geser sprite = muter ngikutin arah jari (yaw model), ketuk
+ * doang = emote/trick asli upstream hewan itu. Latar pastel
+ * nyambung ladang, shadow lembut di bawah sprite, tanpa toast.
+ * Laju render ngikutin setting FPS yg sama (30/45/60).
+ */
+class PetInfoView(context: Context) : View(context), Choreographer.FrameCallback {
+
+    private val density = resources.displayMetrics.density
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val spritePaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val rnd = Random.Default
+
+    /** Penyedia FPS aktif dr setting; MainActivity yg nyambungin. */
+    var fpsProvider: () -> Int = { FpsSetting.DEFAULT }
+
+    private var info: FieldView.PetInfo? = null
+
+    // Yaw model: -PI/2 = ngadep kamera (konvensi mesin sama kek
+    // heading ladang atan2(-hy, hx), hy positif = ke penonton).
+    private var yaw = (-PI / 2).toFloat()
+    private var yawVelocity = 0f
+    private var dragging = false
+
+    private var trickMode = 0
+    private var trickMove = -1
+    private var trickT = 0f
+    private var trickDur = 0f
+    private var trickChain = 0
+    private var lastMove = -1
+
+    private var sprite: Bitmap? = null
+    private val buffer: ByteBuffer =
+        ByteBuffer.allocateDirect(900 * 900 * 4).order(ByteOrder.nativeOrder())
+
+    private var running = false
+    private var lastNanos = 0L
+    private var elapsed = 0f
+    private var renderAccum = 1f
+    private var blinkAt = 2f
+    private var blinkT = 0f
+
+    init {
+        // Opt-out Force Dark, sama kek ladang: inversi mode
+        // malam sistem/MIUI ga boleh ngutak-atik warna pastel.
+        if (android.os.Build.VERSION.SDK_INT >= 29) isForceDarkAllowed = false
+        Pitterpat.init()
+    }
+
+    /** Tunjukin hewan ini; yaw balik ngadep kamera, trick bersih. */
+    fun show(pet: FieldView.PetInfo) {
+        info = pet
+        yaw = (-PI / 2).toFloat()
+        yawVelocity = 0f
+        trickMode = 0
+        trickMove = -1
+        lastMove = -1
+        renderAccum = 1f
+        invalidate()
+    }
+
+    fun start() {
+        if (running) return
+        running = true
+        lastNanos = 0L
+        Choreographer.getInstance().postFrameCallback(this)
+    }
+
+    fun stop() {
+        running = false
+        Choreographer.getInstance().removeFrameCallback(this)
+    }
+
+    override fun onDetachedFromWindow() {
+        stop()
+        super.onDetachedFromWindow()
+    }
+
+    // ---------- emote (trick asli upstream) ----------
+    private fun startTrick(moveIdx: Int) {
+        val pet = info ?: return
+        val mode = if (moveIdx >= 8) FieldView.MODE_HIDE
+            else FieldView.MODE_TRICK + moveIdx
+        val secs = Pitterpat.moveSeconds(pet.idx, mode)
+        lastMove = moveIdx
+        trickMove = moveIdx
+        trickMode = mode
+        trickT = 0f
+        trickDur = when {
+            secs < 0 -> 6f + rnd.nextFloat() * 3f
+            secs == 0f -> 3f
+            else -> secs
+        }
+        trickChain = when {
+            secs < 0 -> FieldView.MODE_WAKE
+            moveIdx >= 8 -> FieldView.MODE_EMERGE
+            else -> 0
+        }
+    }
+
+    private fun randomTrick() {
+        if (trickMode != 0) return
+        var move: Int
+        do { move = rnd.nextInt(9) } while (move == lastMove)
+        startTrick(move)
+    }
+
+    private fun updateTrick(dt: Float) {
+        if (trickMode == 0) return
+        trickT += dt
+        if (trickT < trickDur) return
+        val pet = info
+        val chain = trickChain
+        trickMode = 0
+        trickMove = -1
+        trickChain = 0
+        if (chain != 0 && pet != null) {
+            val secs = Pitterpat.moveSeconds(pet.idx, chain)
+            trickMode = chain
+            trickT = 0f
+            trickDur = max(0.8f, if (secs == 0f) 1.2f else secs)
+        }
+    }
+
+    // ---------- gestur: geser muter, ketuk emote ----------
+    private var downX = 0f
+    private var downY = 0f
+    private var downAtMs = 0L
+    private var lastDragX = 0f
+    private var lastDragAtMs = 0L
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                downX = event.x / density
+                downY = event.y / density
+                downAtMs = event.eventTime
+                lastDragX = downX
+                lastDragAtMs = event.eventTime
+                dragging = true
+                yawVelocity = 0f
+                return true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (!dragging) return true
+                val x = event.x / density
+                val dx = x - lastDragX
+                yaw = PetGesture.yawAfterDrag(yaw, dx)
+                val dtMs = max(1L, event.eventTime - lastDragAtMs)
+                // Kecepatan buat inersia dikit pas jari lepas.
+                yawVelocity = dx * PetGesture.YAW_PER_DP * 1000f / dtMs
+                lastDragX = x
+                lastDragAtMs = event.eventTime
+                renderAccum = 1f // muter hrs responsif ngikutin jari
+                return true
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                val wasDragging = dragging
+                dragging = false
+                if (wasDragging && event.actionMasked == MotionEvent.ACTION_UP) {
+                    val dx = event.x / density - downX
+                    val dy = event.y / density - downY
+                    if (PetGesture.isTap(dx, dy, event.eventTime - downAtMs)) {
+                        yawVelocity = 0f
+                        randomTrick()
+                        renderAccum = 1f
+                    } else if (abs(yawVelocity) > 6f) {
+                        yawVelocity = yawVelocity.coerceIn(-6f, 6f)
+                    }
+                }
+                return true
+            }
+        }
+        return super.onTouchEvent(event)
+    }
+
+    // ---------- loop render ----------
+    override fun doFrame(frameTimeNanos: Long) {
+        if (!running) return
+        Choreographer.getInstance().postFrameCallback(this)
+        if (lastNanos == 0L) {
+            lastNanos = frameTimeNanos
+            return
+        }
+        val dt = min((frameTimeNanos - lastNanos) / 1e9f, 0.25f)
+        lastNanos = frameTimeNanos
+        elapsed += dt
+        updateTrick(dt)
+        if (!dragging && yawVelocity != 0f) {
+            yaw += yawVelocity * dt
+            yawVelocity = PetGesture.decayYawVelocity(yawVelocity, dt)
+            renderAccum = 1f
+        }
+        renderAccum += dt
+        val interval = FpsSetting.intervalSeconds(fpsProvider())
+        if (renderAccum >= interval) {
+            val stepDt = renderAccum
+            renderAccum = min(renderAccum - interval, interval)
+            renderSprite(stepDt)
+            invalidate()
+        }
+    }
+
+    private fun renderSprite(stepDt: Float) {
+        val pet = info ?: return
+        if (width <= 0) return
+        val wDp = width / density
+        // Sprite gede: lebar tujuan ~78% layar, render mesin
+        // ~1:1 pixel tujuan (cap mesin 320).
+        val destWidthPx = wDp * 0.78f * density
+        val scale = spriteRenderScale(destWidthPx, 320f)
+        blinkAt -= stepDt
+        if (blinkAt <= 0) {
+            blinkT = 0.13f
+            blinkAt = 2.3f + rnd.nextFloat() * 2.4f
+        }
+        if (blinkT > 0) blinkT -= stepDt
+        val eye = if (blinkT > 0) 0.05f else 1f
+        buffer.clear()
+        val packed = Pitterpat.render(
+            pet.idx, scale, trickMode, elapsed, yaw,
+            0f, 0f, 0f, 0f, eye, 0f, stepDt, buffer
+        )
+        if (packed != 0) {
+            val w = packed shr 16
+            val h = packed and 0xFFFF
+            var bmp = sprite
+            if (bmp == null || bmp.width != w || bmp.height != h) {
+                bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                sprite = bmp
+            }
+            buffer.position(0)
+            bmp.copyPixelsFromBuffer(buffer)
+            bmp.prepareToDraw()
+        }
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        if (width <= 0 || height <= 0) return
+        val w = width / density
+        val h = height / density
+        canvas.save()
+        canvas.scale(density, density)
+        // Latar pastel nyambung ladang: gradasi rumput lembut
+        // + petak cahaya bulat di belakang sprite.
+        paint.shader = LinearGradient(
+            0f, 0f, 0f, h,
+            intArrayOf(
+                Color.parseColor("#eaf7dc"), Color.parseColor("#cdeec4"),
+                Color.parseColor("#a8dcb0"), Color.parseColor("#8fce9c")
+            ),
+            floatArrayOf(0f, 0.4f, 0.78f, 1f), Shader.TileMode.CLAMP
+        )
+        canvas.drawRect(0f, 0f, w, h, paint)
+        paint.shader = null
+
+        val cx = w / 2f
+        val groundY = h * 0.66f
+        val spriteW = w * 0.78f
+        val spriteH = spriteW * 2.35f / 2.5f
+
+        // Halo cahaya lembut di belakang sprite.
+        paint.shader = RadialGradient(
+            cx, groundY - spriteH * 0.42f, spriteW * 0.62f,
+            Color.argb(90, 255, 252, 235), Color.argb(0, 255, 252, 235),
+            Shader.TileMode.CLAMP
+        )
+        canvas.drawCircle(cx, groundY - spriteH * 0.42f, spriteW * 0.62f, paint)
+        paint.shader = null
+
+        // Petak rumput tempat dia berdiri.
+        paint.shader = RadialGradient(
+            cx, groundY, spriteW * 0.52f,
+            Color.argb(70, 110, 190, 125), Color.argb(0, 110, 190, 125),
+            Shader.TileMode.CLAMP
+        )
+        canvas.save()
+        canvas.translate(cx, groundY)
+        canvas.scale(1f, 0.30f)
+        canvas.drawCircle(0f, 0f, spriteW * 0.52f, paint)
+        canvas.restore()
+        paint.shader = null
+
+        // Shadow lembut persis resep ladang: radius 0.24 lebar
+        // sprite, alpha 0.26, feather.
+        val shRx = spriteW * 0.24f
+        val shRy = spriteW * 0.068f
+        canvas.save()
+        canvas.translate(cx, groundY)
+        canvas.scale(1f, shRy / shRx)
+        paint.shader = RadialGradient(
+            0f, 0f, shRx,
+            intArrayOf(
+                Color.argb(66, 61, 122, 74), Color.argb(50, 61, 122, 74),
+                Color.argb(0, 61, 122, 74)
+            ),
+            floatArrayOf(0f, 0.65f, 1f), Shader.TileMode.CLAMP
+        )
+        canvas.drawCircle(0f, 0f, shRx, paint)
+        paint.shader = null
+        canvas.restore()
+
+        // Bunga kecil pastel di rumput, statis + lembut.
+        val flowerColors = intArrayOf(
+            Color.parseColor("#f7c3d4"), Color.parseColor("#fff3f6"),
+            Color.parseColor("#fde68a"), Color.parseColor("#c4b5fd")
+        )
+        for (i in 0 until 26) {
+            val fx = ((sin(i * 127.1f) * 43758.5453f) % 1f).let {
+                if (it < 0) it + 1f else it
+            } * w
+            val fy = h * 0.55f + ((cos(i * 311.7f) * 12543.123f) % 1f).let {
+                if (it < 0) it + 1f else it
+            } * h * 0.42f
+            paint.color = flowerColors[i % flowerColors.size]
+            paint.alpha = 170
+            canvas.drawCircle(fx, fy, 2.6f, paint)
+            paint.color = Color.parseColor("#f6c453")
+            canvas.drawCircle(fx, fy, 1f, paint)
+        }
+        paint.alpha = 255
+
+        // Sprite gede di tengah, kaki di groundY.
+        sprite?.let { bmp ->
+            val left = cx - spriteW / 2f
+            val top = groundY - spriteH * 0.74f
+            canvas.drawBitmap(
+                bmp, null,
+                RectF(left, top, left + spriteW, top + spriteH),
+                spritePaint
+            )
+        }
+        canvas.restore()
+    }
+
+    /** Buat verifikasi: yaw + mode skrng. */
+    fun debugState(): String =
+        "pet:${info?.id} yaw${"%.2f".format(yaw)} mode:$trickMode"
+}

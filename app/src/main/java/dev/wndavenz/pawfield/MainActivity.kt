@@ -18,6 +18,14 @@ import android.widget.TextView
 class MainActivity : Activity() {
     private lateinit var field: FieldView
     private lateinit var settingsPanel: LinearLayout
+    private lateinit var petDialog: LinearLayout
+    private lateinit var petDialogName: TextView
+    private lateinit var petDialogStatus: TextView
+    private lateinit var infoRoot: FrameLayout
+    private lateinit var petInfoView: PetInfoView
+    private lateinit var infoName: TextView
+    private lateinit var infoDetail: TextView
+    private var focusedPet: FieldView.PetInfo? = null
     private val fpsButtons = mutableMapOf<Int, TextView>()
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
@@ -82,8 +90,178 @@ class MainActivity : Activity() {
         gearLp.setMargins(dp(10), dp(10), dp(10), 0)
         root.addView(gear, gearLp)
 
+        // Kotak dialog ngambang info pet: muncul pas kamera
+        // fokus ke hewan, di bawah layar. Dipencet -> screen
+        // info pet. Pencet ladang di mana aja -> keluar zoom
+        // (dialog ikut ilang lewat onFocusInfo).
+        petDialog = buildPetDialog()
+        val dialogLp = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+        )
+        dialogLp.setMargins(dp(16), 0, dp(16), dp(52))
+        root.addView(petDialog, dialogLp)
+
+        // Screen info pet nutupin semua (gear/kredit/dialog)
+        // pas kebuka; tombol back-nya sendiri di dlm.
+        infoRoot = buildInfoRoot()
+        root.addView(infoRoot, FrameLayout.LayoutParams(-1, -1))
+
+        field.onFocusInfo = { info -> onFocusInfo(info) }
+
         setContentView(root)
         hideSystemBars()
+    }
+
+    private fun buildPetDialog(): LinearLayout {
+        val dialog = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            background = pill(Color.argb(238, 255, 251, 244), dp(22).toFloat())
+            setPadding(dp(18), dp(12), dp(14), dp(12))
+            elevation = dp(6).toFloat()
+            setOnClickListener { openPetInfo() }
+        }
+        val texts = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        petDialogName = TextView(this).apply {
+            textSize = 16f
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            setTextColor(Color.rgb(62, 92, 70))
+        }
+        petDialogStatus = TextView(this).apply {
+            textSize = 12.5f
+            setTextColor(Color.rgb(96, 122, 102))
+            setPadding(0, dp(2), 0, 0)
+        }
+        texts.addView(petDialogName)
+        texts.addView(petDialogStatus)
+        dialog.addView(
+            texts,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        dialog.addView(TextView(this).apply {
+            text = "Info pet ›"
+            textSize = 13.5f
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            background = pill(Color.rgb(125, 190, 140))
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+        })
+        return dialog
+    }
+
+    private fun onFocusInfo(info: FieldView.PetInfo?) {
+        focusedPet = info
+        if (info == null) {
+            petDialog.animate().cancel()
+            petDialog.visibility = View.GONE
+            return
+        }
+        petDialogName.text = "${info.displayName} · ${info.species} ${info.coat}"
+        petDialogStatus.text = info.status
+        if (petDialog.visibility != View.VISIBLE) {
+            petDialog.visibility = View.VISIBLE
+            petDialog.alpha = 0f
+            petDialog.translationY = dp(18).toFloat()
+            petDialog.animate().alpha(1f).translationY(0f).setDuration(240).start()
+        }
+    }
+
+    private fun buildInfoRoot(): FrameLayout {
+        val root = FrameLayout(this).apply {
+            visibility = View.GONE
+            if (android.os.Build.VERSION.SDK_INT >= 29) {
+                isForceDarkAllowed = false
+            }
+        }
+        petInfoView = PetInfoView(this)
+        petInfoView.fpsProvider = { field.spriteFps }
+        root.addView(petInfoView, FrameLayout.LayoutParams(-1, -1))
+
+        val back = TextView(this).apply {
+            text = "‹ Kembali"
+            textSize = 14f
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            setTextColor(Color.rgb(62, 92, 70))
+            background = pill(Color.argb(220, 255, 251, 244))
+            setPadding(dp(16), dp(9), dp(16), dp(9))
+            elevation = dp(4).toFloat()
+            contentDescription = "Kembali ke ladang"
+            setOnClickListener { closePetInfo() }
+        }
+        val backLp = FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START)
+        backLp.setMargins(dp(14), dp(14), dp(14), 0)
+        root.addView(back, backLp)
+
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            background = pill(Color.argb(238, 255, 251, 244), dp(24).toFloat())
+            setPadding(dp(20), dp(14), dp(20), dp(16))
+            elevation = dp(6).toFloat()
+        }
+        infoName = TextView(this).apply {
+            textSize = 21f
+            gravity = Gravity.CENTER
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            setTextColor(Color.rgb(62, 92, 70))
+        }
+        infoDetail = TextView(this).apply {
+            textSize = 13.5f
+            gravity = Gravity.CENTER
+            setTextColor(Color.rgb(96, 122, 102))
+            setPadding(0, dp(3), 0, 0)
+        }
+        panel.addView(infoName)
+        panel.addView(infoDetail)
+        panel.addView(TextView(this).apply {
+            text = "Geser buat muter · ketuk buat emote"
+            textSize = 12f
+            gravity = Gravity.CENTER
+            setTextColor(Color.rgb(125, 155, 132))
+            setPadding(0, dp(9), 0, 0)
+        })
+        val panelLp = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+        )
+        panelLp.setMargins(dp(16), 0, dp(16), dp(22))
+        root.addView(panel, panelLp)
+        return root
+    }
+
+    private fun openPetInfo() {
+        val pet = focusedPet ?: return
+        infoName.text = pet.displayName
+        infoDetail.text = "${pet.species} · coat ${pet.coat} · ${pet.status}"
+        petInfoView.show(pet)
+        infoRoot.visibility = View.VISIBLE
+        infoRoot.alpha = 0f
+        infoRoot.animate().alpha(1f).setDuration(220).start()
+        // Ladang pause render di belakang screen info.
+        field.pause()
+        petInfoView.start()
+    }
+
+    private fun closePetInfo() {
+        if (infoRoot.visibility != View.VISIBLE) return
+        petInfoView.stop()
+        infoRoot.visibility = View.GONE
+        field.resume()
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        when {
+            infoRoot.visibility == View.VISIBLE -> closePetInfo()
+            field.hasPetFocus -> field.clearPetFocus()
+            else -> super.onBackPressed()
+        }
     }
 
     private fun buildSettingsPanel(
@@ -162,10 +340,12 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        field.resume()
+        if (infoRoot.visibility == View.VISIBLE) petInfoView.start()
+        else field.resume()
     }
 
     override fun onPause() {
+        petInfoView.stop()
         field.pause()
         super.onPause()
     }
