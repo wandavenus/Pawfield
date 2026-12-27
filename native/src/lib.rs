@@ -677,14 +677,13 @@ fn draw_prop(canvas: &mut Canvas, mug: [u8; 3], book: [u8; 3], p: &Params, pose:
     }
 }
 
-fn straight(p: u32) -> [u8; 4] {
-    let [r, g, b, a] = p.to_le_bytes();
-    if a == 0 || a == 255 {
-        return [r, g, b, a];
-    }
-    let whole = |v: u8| (u32::from(v) * 255 / u32::from(a)).min(255) as u8;
-    [whole(r), whole(g), whole(b), a]
-}
+// The engine canvas is premultiplied RGBA, and so is an Android
+// Bitmap (ARGB_8888): copyPixelsFromBuffer takes the bytes as-is.
+// The web wrapper un-premultiplied here because Canvas ImageData is
+// straight alpha; doing that on Android made every semi-transparent
+// pixel composite brighter than the grass under it (white shadow
+// pool, white outline halo on device, 2026-12-28). Emit the canvas
+// bytes unchanged so r, g, b <= a holds for every pixel.
 
 pub fn render(idx: usize, p: &Params) -> (usize, usize, Vec2) {
     let mut guard = STAGE.lock().unwrap();
@@ -696,7 +695,10 @@ pub fn render(idx: usize, p: &Params) -> (usize, usize, Vec2) {
         actor.canvas.draw(
             &actor.model,
             &pose,
-            &Shot { scale: p.scale, outline: Outline::Ink, shadow: true, fine: p.fine },
+            // No engine shadow pool: the field draws the one shadow
+            // (ellipse radius 0.24 sprite width, alpha 0.26, feather,
+            // shrinks while hopping), same as the Space.
+            &Shot { scale: p.scale, outline: Outline::Ink, shadow: false, fine: p.fine },
         );
         if p.mode == MODE_SLEEP {
             // Drifting Zeds from the engine's own glyph set.
@@ -733,7 +735,7 @@ pub fn render(idx: usize, p: &Params) -> (usize, usize, Vec2) {
     bytes.clear();
     bytes.reserve(width * height * 4);
     for px in &stage.actors[idx].canvas.pixels {
-        bytes.extend_from_slice(&straight(*px));
+        bytes.extend_from_slice(&px.to_le_bytes());
     }
     stage.bytes = bytes;
     (width, height, anchor)
@@ -850,4 +852,61 @@ pub extern "C" fn pp_anchor_x() -> f32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn pp_anchor_y() -> f32 {
     STAGE.lock().unwrap().as_ref().map_or(0.0, |s| s.anchor.y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Android Bitmap pixels are premultiplied: every emitted pixel
+    // must satisfy r, g, b <= a (one step of rounding slack). The
+    // web wrapper's un-premultiply broke this and turned the shadow
+    // pool and outline halo white on device (2026-12-28). Sweep all
+    // animals, roaming modes, every trick, and several yaws.
+    #[test]
+    fn emitted_pixels_stay_premultiplied() {
+        let modes: Vec<i32> = [MODE_IDLE, MODE_WALK, MODE_SLEEP, MODE_WAVE]
+            .into_iter()
+            .chain((0..9).map(|i| MODE_TRICK + i))
+            .collect();
+        for idx in 0..5 {
+            for &mode in &modes {
+                for yaw in [0.0f32, 0.8, 1.6, 2.6, 3.6, 5.2] {
+                    // A few frames so trick weight/puffs engage.
+                    for step in 0..4 {
+                        let p = Params {
+                            scale: 90.0,
+                            fine: true,
+                            mode,
+                            t: 0.4 + step as f32 * 0.35,
+                            yaw,
+                            lift: 0.0,
+                            sit: 0.0,
+                            lean: 0.0,
+                            head_yaw: 0.0,
+                            head_pitch: 0.0,
+                            paw_l: 0.0,
+                            paw_r: 0.0,
+                            eye_open: 1.0,
+                            aux: 0.5,
+                            dt: 0.05,
+                        };
+                        let (w, h, _) = render(idx, &p);
+                        let guard = STAGE.lock().unwrap();
+                        let bytes = &guard.as_ref().unwrap().bytes;
+                        assert_eq!(bytes.len(), w * h * 4);
+                        for px in bytes.chunks_exact(4) {
+                            let (r, g, b, a) =
+                                (px[0] as u16, px[1] as u16, px[2] as u16, px[3] as u16);
+                            assert!(
+                                r <= a + 1 && g <= a + 1 && b <= a + 1,
+                                "animal {idx} mode {mode} yaw {yaw}: \
+                                 pixel {px:?} is not premultiplied"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

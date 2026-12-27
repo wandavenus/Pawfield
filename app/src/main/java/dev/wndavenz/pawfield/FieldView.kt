@@ -1444,6 +1444,10 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
         canvas.scale(density, density)
         paintEnvGround(canvas)
         evCur?.let { paintEventGround(canvas, it) }
+        // Shared paint: shadow + sprite must not inherit a leftover
+        // alpha/shader from the environment/event passes above.
+        paint.alpha = 255
+        paint.shader = null
         val order = animals.sortedBy { it.y }
         for (a in order) {
             val s = depthScale(a.y) * a.def.sizeK

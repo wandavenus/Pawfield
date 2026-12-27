@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/workspace/tmp-pitterpat/rustup}"
 export CARGO_HOME="${CARGO_HOME:-$HOME/workspace/tmp-pitterpat/cargo}"
-NDK="${ANDROID_NDK_HOME:-$HOME/workspace/tools/android-sdk/ndk/28.2.13676358}"
+NDK="${ANDROID_NDK_HOME:-$HOME/workspace/tools/android-sdk/ndk/30.0.16248370}"
 BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
 TARGET=aarch64-linux-android
 API=26
