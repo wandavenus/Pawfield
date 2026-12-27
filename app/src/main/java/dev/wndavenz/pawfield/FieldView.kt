@@ -30,6 +30,22 @@ import kotlin.math.sin
 import kotlin.random.Random
 
 /**
+ * Skala render sprite mesin buat lebar tujuan [destWidthPx] di layar:
+ * canvas mesin lebarnya scale*2.5 px, jd 1:1 itu destWidthPx/2.5.
+ * Dikuantisasi langkah 6 biar bitmap ga dialokasi ulang tiap frame
+ * pas hewan jalan menjauh/mendekat, dan dicap di [cap] (skala lama)
+ * biar hewan dekat ga lbh berat dr sebelumnya. Render tetap di skala
+ * penuh buat semua hewan bikin hewan jauh (ngadep atas, kecil)
+ * ke-downscale ~2x pas digambar dan tepi outline-nya kebaca putih
+ * di device (2026-12-28); skala ngikutin tujuan ngilangin itu.
+ */
+internal fun spriteRenderScale(destWidthPx: Float, cap: Float): Float {
+    val exact = destWidthPx / 2.5f
+    val quantized = (exact / 6f).roundToInt() * 6f
+    return quantized.coerceIn(44f, max(44f, cap))
+}
+
+/**
  * Ladang Hewan native: port setia dr Space ladang-hewan (ALL PASS
  * di device). Koordinat kerja = dp (px CSS di Space), canvas
  * diskala density pas gambar. Hewan dirender mesin asli Pitterpat
@@ -54,6 +70,9 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
     private var placed = false
 
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    // Sprite digambar diskala (kedalaman): filter bitmap wajib biar
+    // tepi outline ga aliasing/pucat pas downscale di GPU.
+    private val spritePaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val rnd = Random.Default
 
     private fun depthT(y: Float) =
@@ -1314,7 +1333,9 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
             }
             val eye = if (a.trick == null && a.state == "sleep") 0.05f
                 else eyeOpen(a, stepDt) * a.eyeK
-            val petScale = if (a.id == "cat") max(44f, scale * 0.72f) else scale
+            val cap = if (a.id == "cat") max(44f, scale * 0.72f) else scale
+            val destWidthPx = baseW * depthScale(a.y) * a.def.sizeK * density
+            val petScale = spriteRenderScale(destWidthPx, cap)
             a.buffer.clear()
             val packed = Pitterpat.render(
                 a.def.idx, petScale, mode, t + a.phase,
@@ -1485,7 +1506,7 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
                 bmp, null,
                 RectF(a.x - w / 2, a.y - h * 0.74f - a.lift, a.x + w / 2,
                     a.y - h * 0.74f - a.lift + h),
-                paint
+                spritePaint
             )
         }
         paintEnvFront(canvas)

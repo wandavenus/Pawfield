@@ -24,29 +24,22 @@ jobs:
           java-version: "21"
           cache: gradle
 
-      # NDK + platform + build-tools are big downloads; cache the
-      # installed folders keyed by their exact versions.
-      - name: Cache Android SDK components
-        uses: actions/cache@v6
-        with:
-          path: |
-            /usr/local/lib/android/sdk/ndk/${{ env.NDK_VERSION }}
-            /usr/local/lib/android/sdk/platforms/${{ env.PLATFORM_VERSION }}
-            /usr/local/lib/android/sdk/build-tools/${{ env.BUILD_TOOLS_VERSION }}
-          key: android-sdk-ndk${{ env.NDK_VERSION }}-${{ env.PLATFORM_VERSION }}-bt${{ env.BUILD_TOOLS_VERSION }}
-
+      # NDK + platform + build-tools ship in the runner image, so no
+      # SDK cache (restoring one failed on permissions and wasted
+      # ~19s/run, run #6 log). Install only what's missing, and only
+      # accept licenses when something actually gets installed.
       - name: Install NDK + platform (missing only)
         run: |
           SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
-          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
           missing=()
           [ -d "$SDK/ndk/$NDK_VERSION" ] || missing+=("ndk;$NDK_VERSION")
           [ -d "$SDK/platforms/$PLATFORM_VERSION" ] || missing+=("platforms;$PLATFORM_VERSION")
           [ -d "$SDK/build-tools/$BUILD_TOOLS_VERSION" ] || missing+=("build-tools;$BUILD_TOOLS_VERSION")
           if [ ${#missing[@]} -gt 0 ]; then
+            yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
             "$SDK/cmdline-tools/latest/bin/sdkmanager" "${missing[@]}"
           else
-            echo "SDK components already present (cache hit), skipping install"
+            echo "SDK components already present in runner image, skipping install"
           fi
 
       - name: Set up Rust
@@ -77,16 +70,36 @@ jobs:
 
       - name: Build native engine (Pitterpat core, GPL v3)
         run: |
+          # Cargo freshness is mtime-based: a fresh checkout stamps
+          # sources newer than the restored target cache, so cargo
+          # recompiled despite a cache hit (run #6). The cache key
+          # already hashes the sources, so on a hit they are
+          # identical; stamp them old so the cache is actually used.
+          find native vendor -type f -not -path 'native/target/*' \
+            -exec touch -d @946684800 {} +
           export RUSTUP_HOME="$HOME/.rustup"
           export CARGO_HOME="$HOME/.cargo"
           export ANDROID_NDK_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/ndk/$NDK_VERSION"
           ./native/build-native.sh
 
+      # Configuration cache (Gradle docs: normal mode, problems=fail
+      # default; read-only is for CI without a persistent cache, but
+      # actions/cache persists .gradle/configuration-cache here, so
+      # normal mode is right). Keyed by build logic; Gradle itself
+      # invalidates entries whose inputs changed.
+      - name: Cache Gradle configuration cache
+        uses: actions/cache@v6
+        with:
+          path: .gradle/configuration-cache
+          key: gradle-config-cache-${{ hashFiles('**/*.gradle.kts', 'gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-config-cache-
+
       - name: Unit tests
-        run: ./gradlew :app:testDebugUnitTest --stacktrace
+        run: ./gradlew :app:testDebugUnitTest --configuration-cache --stacktrace
 
       - name: Build release APK (R8 minified, debug signing for testing)
-        run: ./gradlew :app:assembleRelease --stacktrace
+        run: ./gradlew :app:assembleRelease --configuration-cache --stacktrace
 
       - name: Show APK size
         run: ls -lh app/build/outputs/apk/release/
