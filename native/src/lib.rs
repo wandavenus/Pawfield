@@ -63,6 +63,8 @@ struct Actor {
     mug: [u8; 3],
     book: [u8; 3],
     trick: Trick,
+    // Scratch for the ink-band pass (distance-to-transparent field).
+    edge_dist: Vec<u16>,
 }
 
 // The upstream posture spring (flesh.rs), copied because flesh is a
@@ -185,6 +187,7 @@ fn build_stage() -> Stage {
             mug,
             book,
             trick: Trick::new(0x9E3779B9 ^ (i as u32 + 1).wrapping_mul(0x85EBCA6B)),
+            edge_dist: Vec::new(),
         })
         .collect();
     Stage { actors, bytes: Vec::new(), width: 0, height: 0, anchor: Vec2::ZERO }
@@ -685,6 +688,110 @@ fn draw_prop(canvas: &mut Canvas, mug: [u8; 3], book: [u8; 3], p: &Params, pose:
 // pool, white outline halo on device, 2026-12-28). Emit the canvas
 // bytes unchanged so r, g, b <= a holds for every pixel.
 
+/// Guarantee the Ink outline band is actually ink-dark in the
+/// emitted pixels. On device (Mi 9T, 2026-12-28) the capybara's
+/// outline intermittently came out white at night/in rain while
+/// host renders of the same engine, pose and tint are clean, and
+/// neither the premultiplied fix (1.1) nor the render-scale fix
+/// (1.2) cured it. Whatever layer brightens the edge on device,
+/// the sprite that leaves this wrapper now satisfies the outline
+/// invariant by construction: no pixel within one ink width of
+/// transparency is brighter than the model's ink (plus slack).
+/// Host pixels already satisfy it (ink band luminance ~61 vs the
+/// ~89 threshold at full alpha), so the look is unchanged where
+/// the engine already did its job; light belly/muzzle/pond pixels
+/// deeper than the band are untouched. Runs before the Zed/puff
+/// glyphs and held props are painted, so those keep their own
+/// light fills and outlines.
+fn enforce_ink_band(
+    pixels: &mut [u32],
+    width: usize,
+    height: usize,
+    ink: Vec3,
+    scale: f32,
+    dist: &mut Vec<u16>,
+) {
+    if width == 0 || height == 0 || pixels.len() < width * height {
+        return;
+    }
+    // One ink width, matching the engine's INK_WIDTH (0.030).
+    let band = (scale * 0.030).floor().clamp(2.0, 6.0) as u16;
+    let limit = band * 10;
+    let far = limit + 10;
+    dist.clear();
+    dist.resize(width * height, far);
+    for (d, px) in dist.iter_mut().zip(pixels.iter()) {
+        if px >> 24 < 128 {
+            *d = 0;
+        }
+    }
+    // Two-pass chamfer distance (x10: orthogonal 10, diagonal 14).
+    for y in 0..height {
+        for x in 0..width {
+            let i = y * width + x;
+            let mut d = dist[i];
+            if x > 0 {
+                d = d.min(dist[i - 1] + 10);
+            }
+            if y > 0 {
+                d = d.min(dist[i - width] + 10);
+                if x > 0 {
+                    d = d.min(dist[i - width - 1] + 14);
+                }
+                if x + 1 < width {
+                    d = d.min(dist[i - width + 1] + 14);
+                }
+            }
+            dist[i] = d.min(far);
+        }
+    }
+    for y in (0..height).rev() {
+        for x in (0..width).rev() {
+            let i = y * width + x;
+            let mut d = dist[i];
+            if x + 1 < width {
+                d = d.min(dist[i + 1] + 10);
+            }
+            if y + 1 < height {
+                d = d.min(dist[i + width] + 10);
+                if x + 1 < width {
+                    d = d.min(dist[i + width + 1] + 14);
+                }
+                if x > 0 {
+                    d = d.min(dist[i + width - 1] + 14);
+                }
+            }
+            dist[i] = d.min(far);
+        }
+    }
+    let ink_rgb = ink * 255.0;
+    let ink_lum = 0.30 * ink_rgb.x + 0.59 * ink_rgb.y + 0.11 * ink_rgb.z;
+    for (px, &d) in pixels.iter_mut().zip(dist.iter()) {
+        if d == 0 || d > limit {
+            continue;
+        }
+        let a = (*px >> 24) as f32;
+        if a < 16.0 {
+            continue;
+        }
+        let (r, g, b) = (
+            (*px & 0xFF) as f32,
+            ((*px >> 8) & 0xFF) as f32,
+            ((*px >> 16) & 0xFF) as f32,
+        );
+        let lum = 0.30 * r + 0.59 * g + 0.11 * b;
+        // Premultiplied threshold: ink luminance scaled by coverage.
+        if lum <= (ink_lum + 28.0) * a / 255.0 {
+            continue;
+        }
+        let k = a / 255.0;
+        *px = ((a as u32) << 24)
+            | ((ink_rgb.z * k) as u32) << 16
+            | ((ink_rgb.y * k) as u32) << 8
+            | (ink_rgb.x * k) as u32;
+    }
+}
+
 pub fn render(idx: usize, p: &Params) -> (usize, usize, Vec2) {
     let mut guard = STAGE.lock().unwrap();
     let stage = guard.get_or_insert_with(build_stage);
@@ -699,6 +806,14 @@ pub fn render(idx: usize, p: &Params) -> (usize, usize, Vec2) {
             // (ellipse radius 0.24 sprite width, alpha 0.26, feather,
             // shrinks while hopping), same as the Space.
             &Shot { scale: p.scale, outline: Outline::Ink, shadow: false, fine: p.fine },
+        );
+        enforce_ink_band(
+            &mut actor.canvas.pixels,
+            actor.canvas.width,
+            actor.canvas.height,
+            actor.model.ink,
+            p.scale,
+            &mut actor.edge_dist,
         );
         if p.mode == MODE_SLEEP {
             // Drifting Zeds from the engine's own glyph set.
@@ -858,6 +973,10 @@ pub extern "C" fn pp_anchor_y() -> f32 {
 mod tests {
     use super::*;
 
+    // render() shares one global stage; serialize the tests that
+    // drive it so parallel test threads cannot interleave poses.
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
     // Android Bitmap pixels are premultiplied: every emitted pixel
     // must satisfy r, g, b <= a (one step of rounding slack). The
     // web wrapper's un-premultiply broke this and turned the shadow
@@ -865,6 +984,7 @@ mod tests {
     // animals, roaming modes, every trick, and several yaws.
     #[test]
     fn emitted_pixels_stay_premultiplied() {
+        let _serial = TEST_LOCK.lock().unwrap();
         let modes: Vec<i32> = [MODE_IDLE, MODE_WALK, MODE_SLEEP, MODE_WAVE]
             .into_iter()
             .chain((0..9).map(|i| MODE_TRICK + i))
@@ -903,6 +1023,154 @@ mod tests {
                                 "animal {idx} mode {mode} yaw {yaw}: \
                                  pixel {px:?} is not premultiplied"
                             );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // The device white-outline bug (capybara rim white at night in
+    // rain, video 2026-12-28) survived the premultiplied fix and
+    // the render-scale fix, so the emitted sprite now guarantees
+    // the ink band by construction. Pin it two ways: a synthetic
+    // white rim must come out ink-dark while the light interior
+    // survives, and every roaming render must satisfy the band
+    // invariant at every scale/yaw/sit the field can produce.
+    #[test]
+    fn ink_band_darkens_white_rim_keeps_interior() {
+        // 40x40: transparent border, 3px opaque white rim, light
+        // cream interior, one semi-transparent white edge pixel.
+        let (w, h) = (40usize, 40usize);
+        let mut px = vec![0u32; w * h];
+        for y in 4..36 {
+            for x in 4..36 {
+                let rim = x < 7 || x >= 33 || y < 7 || y >= 33;
+                px[y * w + x] = if rim { 0xFFFF_FFFF } else { 0xFFF6_DEC4 };
+            }
+        }
+        px[3 * w + 20] = 0x807F_7F7F; // semi white, premultiplied
+        let ink = vec3(0.30, 0.20, 0.24);
+        let mut dist = Vec::new();
+        enforce_ink_band(&mut px, w, h, ink, 151.0, &mut dist);
+        let lum = |p: u32| {
+            0.30 * (p & 0xFF) as f32
+                + 0.59 * ((p >> 8) & 0xFF) as f32
+                + 0.11 * ((p >> 16) & 0xFF) as f32
+        };
+        assert!(lum(px[5 * w + 20]) < 90.0, "rim still light: {:#x}", px[5 * w + 20]);
+        assert!(lum(px[3 * w + 20]) < 45.0, "semi rim still light: {:#x}", px[3 * w + 20]);
+        assert_eq!(px[20 * w + 20], 0xFFF6_DEC4, "interior must survive");
+        assert_eq!(px[0], 0, "transparent stays transparent");
+    }
+
+    #[test]
+    fn roaming_sprites_satisfy_ink_band() {
+        let _serial = TEST_LOCK.lock().unwrap();
+        // Drain any trick puffs left by earlier tests: glyphs are
+        // painted after the ink-band pass on purpose and may be
+        // light at their edge.
+        for idx in 0..5 {
+            for _ in 0..40 {
+                let p = Params {
+                    scale: 90.0,
+                    fine: true,
+                    mode: MODE_IDLE,
+                    t: 0.0,
+                    yaw: 0.0,
+                    lift: 0.0,
+                    sit: 0.0,
+                    lean: 0.0,
+                    head_yaw: 0.0,
+                    head_pitch: 0.0,
+                    paw_l: 0.0,
+                    paw_r: 0.0,
+                    eye_open: 1.0,
+                    aux: 0.5,
+                    dt: 0.05,
+                };
+                render(idx, &p);
+            }
+        }
+        for idx in 0..5 {
+            for mode in [MODE_IDLE, MODE_WALK] {
+                for sit in [0.0f32, 0.85] {
+                    for scale in [44.0f32, 78.0, 120.0, 151.0] {
+                        for yaw in [0.0f32, 1.57, 3.14, 4.71] {
+                            let p = Params {
+                                scale,
+                                fine: true,
+                                mode,
+                                t: 1.3,
+                                yaw,
+                                lift: 0.0,
+                                sit,
+                                lean: 0.0,
+                                head_yaw: 0.2,
+                                head_pitch: 0.0,
+                                paw_l: 0.0,
+                                paw_r: 0.0,
+                                eye_open: 1.0,
+                                aux: 0.5,
+                                dt: 0.05,
+                            };
+                            let (w, h, _) = render(idx, &p);
+                            let guard = STAGE.lock().unwrap();
+                            let stage = guard.as_ref().unwrap();
+                            let bytes = &stage.bytes;
+                            let ink = stage.actors[idx].model.ink * 255.0;
+                            let ink_lum =
+                                0.30 * ink.x + 0.59 * ink.y + 0.11 * ink.z;
+                            let band = (scale * 0.030).floor().clamp(2.0, 6.0);
+                            // Brute-force distance to alpha<128.
+                            for y in 0..h {
+                                for x in 0..w {
+                                    let i = (y * w + x) * 4;
+                                    let a = bytes[i + 3] as f32;
+                                    if a < 16.0 {
+                                        continue;
+                                    }
+                                    let lum = 0.30 * bytes[i] as f32
+                                        + 0.59 * bytes[i + 1] as f32
+                                        + 0.11 * bytes[i + 2] as f32;
+                                    if lum <= (ink_lum + 30.0) * a / 255.0 {
+                                        continue;
+                                    }
+                                    let r = band as i32;
+                                    let mut near_transparent = false;
+                                    'scan: for dy in -r..=r {
+                                        for dx in -r..=r {
+                                            if (dx * dx + dy * dy) as f32
+                                                > band * band
+                                            {
+                                                continue;
+                                            }
+                                            let (nx, ny) =
+                                                (x as i32 + dx, y as i32 + dy);
+                                            if nx < 0
+                                                || ny < 0
+                                                || nx >= w as i32
+                                                || ny >= h as i32
+                                                || bytes[(ny as usize * w
+                                                    + nx as usize)
+                                                    * 4
+                                                    + 3]
+                                                    < 128
+                                            {
+                                                near_transparent = true;
+                                                break 'scan;
+                                            }
+                                        }
+                                    }
+                                    assert!(
+                                        !near_transparent,
+                                        "animal {idx} mode {mode} sit {sit} \
+                                         scale {scale} yaw {yaw}: light \
+                                         pixel lum {lum:.0} a {a:.0} inside \
+                                         ink band at {x},{y}"
+                                    );
+                                }
+                            }
                         }
                     }
                 }

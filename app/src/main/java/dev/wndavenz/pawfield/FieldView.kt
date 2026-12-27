@@ -1353,6 +1353,10 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
                 }
                 a.buffer.position(0)
                 bmp.copyPixelsFromBuffer(a.buffer)
+                // Bitmap dimutasi tiap render: kasih tau HWUI biar
+                // texture-nya di-upload ulang sebelum digambar, ga
+                // nyajiin edge basi/pucat dr frame sebelumnya.
+                bmp.prepareToDraw()
             }
             a.drift = if (a.trick != null) Pitterpat.drift(a.def.idx) else 0f
         }
@@ -1502,10 +1506,18 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
             paint.shader = null
             canvas.restore()
             val bmp = a.sprite ?: continue
+            // Snap rect tujuan ke pixel device bulat: bitmap dirender
+            // ~1:1 sama tujuan (spriteRenderScale), jd sampling GPU
+            // pas di tengah texel, ga nge-blur outline ink tipis ke
+            // pixel transparan di sebelahnya (fringe pucat di device).
+            val leftPx = ((a.x - w / 2) * density).roundToInt()
+            val topPx = ((a.y - h * 0.74f - a.lift) * density).roundToInt()
+            val rightPx = ((a.x + w / 2) * density).roundToInt()
+            val bottomPx = ((a.y - h * 0.74f - a.lift + h) * density).roundToInt()
             canvas.drawBitmap(
                 bmp, null,
-                RectF(a.x - w / 2, a.y - h * 0.74f - a.lift, a.x + w / 2,
-                    a.y - h * 0.74f - a.lift + h),
+                RectF(leftPx / density, topPx / density,
+                    rightPx / density, bottomPx / density),
                 spritePaint
             )
         }
