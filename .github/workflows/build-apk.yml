@@ -59,24 +59,12 @@ jobs:
           restore-keys: |
             cargo-registry-
 
-      # Target cache key includes the native source hash, so any
-      # source change is a clean miss and can never reuse a stale
-      # engine build. No restore-keys on purpose.
-      - name: Cache native target
-        uses: actions/cache@v6
-        with:
-          path: native/target
-          key: cargo-target-${{ hashFiles('native/Cargo.lock', 'native/Cargo.toml', 'native/src/**', 'native/jni_shim.c', 'native/exports.map', 'native/build-native.sh', 'vendor/**') }}
+      # No native target cache: cargo recompiled both crates despite
+      # a hit even with source mtimes normalized (run #7), so the
+      # 22 MB cache bought nothing. Registry cache above stays.
 
       - name: Build native engine (Pitterpat core, GPL v3)
         run: |
-          # Cargo freshness is mtime-based: a fresh checkout stamps
-          # sources newer than the restored target cache, so cargo
-          # recompiled despite a cache hit (run #6). The cache key
-          # already hashes the sources, so on a hit they are
-          # identical; stamp them old so the cache is actually used.
-          find native vendor -type f -not -path 'native/target/*' \
-            -exec touch -d @946684800 {} +
           export RUSTUP_HOME="$HOME/.rustup"
           export CARGO_HOME="$HOME/.cargo"
           export ANDROID_NDK_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/ndk/$NDK_VERSION"
