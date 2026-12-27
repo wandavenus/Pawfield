@@ -4,14 +4,13 @@ plugins {
 
 android {
     namespace = "dev.wndavenz.pawfield"
-    compileSdk = 37
-    compileSdkMinor = 2
+    compileSdk = 36
     ndkVersion = "28.2.13676358"
 
     defaultConfig {
         applicationId = "dev.wndavenz.pawfield"
         minSdk = 26
-        targetSdk = 37
+        targetSdk = 36
         versionCode = 1
         versionName = "1.0"
 
