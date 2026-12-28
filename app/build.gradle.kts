@@ -11,8 +11,8 @@ android {
         applicationId = "dev.wndavenz.pawfield"
         minSdk = 26
         targetSdk = 36
-        versionCode = 15
-        versionName = "1.12"
+        versionCode = 16
+        versionName = "1.13"
 
         ndk {
             abiFilters += "arm64-v8a"
