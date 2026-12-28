@@ -742,10 +742,10 @@ object FieldPaint {
             c.drawArc(RectF(x - 17f * u, y - 8f * u, x + 17f * u, y + 16f * u),
                 0f, 180f, true, paint)
             val fruit = intArrayOf(hex("#8b5cf6"), hex("#e5484d"), hex("#f59e6c"), hex("#a7d7a0"))
-            for (i in 0 until 4)
-                paint.color = fruit[i].also {
-                    c.drawCircle(x + (i - 1.5f) * 8f * u, y - 6f * u, 5f * u, paint)
-                }
+            for (i in 0 until 4) {
+                paint.color = fruit[i]
+                c.drawCircle(x + (i - 1.5f) * 8f * u, y - 6f * u, 5f * u, paint)
+            }
         }
         // keju + crackers
         item(-48f, 38f) { x, y ->

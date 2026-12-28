@@ -63,7 +63,10 @@ internal class PetInfoPace {
         samples++
         if (samples < SAMPLES_PER_STEP) return
         val budgetMs = 1000f / FpsSetting.validate(fps) * BUDGET_FRACTION
-        val floor = max(MIN_SCALE, quantize(cap * FLOOR_FRACTION))
+        // Cap kecil (jendela sempit) lantainya ikut cap, bkn
+        // MIN_SCALE: coerceIn(floor,cap) range kosong = throw
+        // di thread render (audit 1.16).
+        val floor = min(cap, max(MIN_SCALE, quantize(cap * FLOOR_FRACTION)))
         // Biaya raster ~ skala^2, jd skala tujuan dr rasio budget.
         val desired = scale * sqrt(budgetMs / emaMs)
         val next = when {

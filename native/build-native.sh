@@ -11,7 +11,7 @@ API=26
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$BIN/${TARGET}${API}-clang"
 export CC_aarch64_linux_android="$BIN/${TARGET}${API}-clang"
 export AR_aarch64_linux_android="$BIN/llvm-ar"
-"$CARGO_HOME/bin/cargo" build --release --target $TARGET
+"$CARGO_HOME/bin/cargo" build --release --locked --target $TARGET
 OUT=../app/src/main/jniLibs/arm64-v8a
 mkdir -p "$OUT"
 # Ekspor cuma boundary JNI (version script), build-id sha1, dan

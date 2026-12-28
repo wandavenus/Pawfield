@@ -7,6 +7,20 @@ plugins {
 // tanpa env ini jatuh ke debug signing bawaan. Ini debug key buat
 // app hobi, bkn release key.
 val pawfieldKeystorePath = providers.environmentVariable("PAWFIELD_KEYSTORE_PATH").orNull
+val pawfieldKeystorePassword =
+    providers.environmentVariable("PAWFIELD_KEYSTORE_PASSWORD").orNull
+val pawfieldKeyAlias = providers.environmentVariable("PAWFIELD_KEY_ALIAS").orNull
+// Env signing setengah-setengah = error jelas di awal, bkn gagal
+// signing buram di akhir / diam-diam jatuh ke debug key lain.
+if ((pawfieldKeystorePath == null) != (pawfieldKeystorePassword == null) ||
+    (pawfieldKeystorePath == null) != (pawfieldKeyAlias == null)
+) {
+    throw GradleException(
+        "Env signing Pawfield ga lengkap: PAWFIELD_KEYSTORE_PATH, " +
+            "PAWFIELD_KEYSTORE_PASSWORD, PAWFIELD_KEY_ALIAS hrs " +
+            "bertiga atau ga sama sekali."
+    )
+}
 
 android {
     namespace = "dev.wndavenz.pawfield"
@@ -29,9 +43,8 @@ android {
         if (pawfieldKeystorePath != null) {
             create("pawfieldDebug") {
                 storeFile = file(pawfieldKeystorePath)
-                storePassword =
-                    providers.environmentVariable("PAWFIELD_KEYSTORE_PASSWORD").orNull
-                keyAlias = providers.environmentVariable("PAWFIELD_KEY_ALIAS").orNull
+                storePassword = pawfieldKeystorePassword
+                keyAlias = pawfieldKeyAlias
                 keyPassword = storePassword
             }
         }
@@ -81,4 +94,25 @@ kotlin {
 
 dependencies {
     testImplementation("junit:junit:4.13.2")
+}
+
+// .so native ga masuk git (jniLibs di-gitignore): build release
+// tanpa .so hrs gagal keras, bkn APK lolos tp crash pas dibuka.
+val verifyNativeLib = tasks.register("verifyNativeLib") {
+    val so = layout.projectDirectory.file(
+        "src/main/jniLibs/arm64-v8a/libpawfield.so"
+    )
+    inputs.file(so).optional()
+    doLast {
+        val f = so.asFile
+        if (!f.isFile || f.length() == 0L) {
+            throw GradleException(
+                "libpawfield.so ga ada/kosong di jniLibs/arm64-v8a. " +
+                    "Jalanin native/build-native.sh dl."
+            )
+        }
+    }
+}
+tasks.configureEach {
+    if (name == "assembleRelease") dependsOn(verifyNativeLib)
 }

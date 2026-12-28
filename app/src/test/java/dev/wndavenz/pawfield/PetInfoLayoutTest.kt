@@ -28,4 +28,17 @@ class PetInfoLayoutTest {
         // Margin kiri/kanan simetris, masi ada napas.
         assertTrue((w - spriteW) / 2f >= 12f)
     }
+
+    @Test
+    fun landscapeSpriteFitsHeight() {
+        // Audit 1.16: landscape 852x392 sprite ga boleh
+        // kepotong atas/bawah.
+        val spriteW = PetInfoView.spriteWidthDp(852f, 392f)
+        val spriteH = spriteW * 2.35f / 2.5f
+        val groundY = 392f * PetInfoView.GROUND_FRACTION
+        assertTrue(groundY - spriteH * 0.74f > 0f)
+        assertTrue(groundY + spriteH * 0.26f < 392f)
+        // Portrait tetep 92% lebar.
+        assertEquals(392f * 0.92f, PetInfoView.spriteWidthDp(392f, 852f), 0.01f)
+    }
 }

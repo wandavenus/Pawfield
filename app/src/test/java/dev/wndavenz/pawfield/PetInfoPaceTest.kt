@@ -76,4 +76,16 @@ class PetInfoPaceTest {
         pace.reset()
         assertEquals(240f, pace.currentScale(320f), 0.01f)
     }
+
+    @Test
+    fun capBelowMinScaleDoesNotThrow() {
+        // Audit 1.16: cap < MIN_SCALE (144) dl bikin
+        // coerceIn(floor, cap) range kosong -> throw.
+        val pace = PetInfoPace()
+        assertEquals(100f, pace.currentScale(100f), 0.01f)
+        feed(pace, 65f, fps = 60, max = 100f, n = 40)
+        assertTrue(pace.scale <= 100f)
+        feed(pace, 5f, fps = 30, max = 100f, n = 40)
+        assertTrue(pace.scale <= 100f)
+    }
 }

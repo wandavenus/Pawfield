@@ -119,7 +119,7 @@ object TimeLock {
         "Senja" to 18.3f, "Malam" to 21f, "Tengah Malam" to 0f
     )
     fun validateHour(hour: Float): Float =
-        if (hour.isNaN()) 12f else ((hour % 24f) + 24f) % 24f
+        if (!hour.isFinite()) 12f else ((hour % 24f) + 24f) % 24f
 
     fun phaseLabel(hour: Float): String = when (validateHour(hour)) {
         in 4.5f..<8f -> "pagi"
@@ -131,10 +131,9 @@ object TimeLock {
     }
 
     fun clockLabel(hour: Float): String {
-        val h = validateHour(hour)
-        val hh = h.toInt()
-        val mm = kotlin.math.round((h - hh) * 60f).toInt().coerceIn(0, 59)
-        return "%02d.%02d".format(hh, mm)
+        // Bulatin ke menit total dl: 7,999 -> 08.00, bkn 07.59.
+        val total = kotlin.math.round(validateHour(hour) * 60f).toInt() % (24 * 60)
+        return "%02d.%02d".format(total / 60, total % 60)
     }
 }
 

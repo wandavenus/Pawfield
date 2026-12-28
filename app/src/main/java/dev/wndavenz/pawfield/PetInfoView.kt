@@ -73,8 +73,12 @@ class PetInfoView(context: Context) : View(context), Choreographer.FrameCallback
     @Volatile private var sprite: Bitmap? = null
     private val spriteSlots = arrayOfNulls<Bitmap>(3)
     private var spriteSlot = 0
-    private val buffer: ByteBuffer =
+    // Lazy: 3,2 MB direct buffer cm dialokasi pas info pet
+    // pertama dibuka, bkn tiap onCreate.
+    private val buffer: ByteBuffer by lazy {
         ByteBuffer.allocateDirect(900 * 900 * 4).order(ByteOrder.nativeOrder())
+    }
+    private val destRect = RectF()
     private var renderThread: HandlerThread? = null
     private var renderHandler: Handler? = null
     @Volatile private var renderBusy = false
@@ -104,6 +108,9 @@ class PetInfoView(context: Context) : View(context), Choreographer.FrameCallback
     /** Tunjukin hewan ini; yaw balik ngadep kamera, trick bersih. */
     fun show(pet: FieldView.PetInfo) {
         info = pet
+        contentDescription =
+            "Sprite ${pet.displayName}. Geser buat muter, ketuk buat emote."
+        isFocusable = true
         // Sprite hewan sebelumnya jangan sempet tampil; render
         // latar yg lg jalan buat hewan lama jg ga boleh publish.
         renderGeneration++
@@ -133,6 +140,8 @@ class PetInfoView(context: Context) : View(context), Choreographer.FrameCallback
 
     override fun onDetachedFromWindow() {
         stop()
+        bgBitmap?.recycle()
+        bgBitmap = null
         renderThread?.quitSafely()
         renderThread = null
         renderHandler = null
@@ -194,6 +203,7 @@ class PetInfoView(context: Context) : View(context), Choreographer.FrameCallback
     }
 
     // ---------- gestur: geser muter, ketuk emote ----------
+    private var activePointerId = MotionEvent.INVALID_POINTER_ID
     private var downX = 0f
     private var downY = 0f
     private var downAtMs = 0L
@@ -203,6 +213,7 @@ class PetInfoView(context: Context) : View(context), Choreographer.FrameCallback
     override fun onTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                activePointerId = event.getPointerId(0)
                 downX = event.x / density
                 downY = event.y / density
                 downAtMs = event.eventTime
@@ -214,29 +225,54 @@ class PetInfoView(context: Context) : View(context), Choreographer.FrameCallback
             }
             MotionEvent.ACTION_MOVE -> {
                 if (!dragging) return true
-                val x = event.x / density
+                val idx = event.findPointerIndex(activePointerId)
+                if (idx < 0) return true
+                val x = event.getX(idx) / density
                 val dx = x - lastDragX
                 yaw = PetGesture.yawAfterDrag(yaw, dx)
-                val dtMs = max(1L, event.eventTime - lastDragAtMs)
-                // Kecepatan buat inersia dikit pas jari lepas.
-                yawVelocity = dx * PetGesture.YAW_PER_DP * 1000f / dtMs
+                val dtMs = max(8L, event.eventTime - lastDragAtMs)
+                // Kecepatan inersia dihalusin: jitter 1 ms ga
+                // langsung jd fling maks (audit 1.16).
+                val inst = dx * PetGesture.YAW_PER_DP * 1000f / dtMs
+                yawVelocity = yawVelocity * 0.6f + inst * 0.4f
                 lastDragX = x
                 lastDragAtMs = event.eventTime
                 renderAccum = 1f // muter hrs responsif ngikutin jari
                 return true
             }
+            MotionEvent.ACTION_POINTER_UP -> {
+                // Jari aktif lepas tp jari lain masi nempel:
+                // serah terima tanpa lompatan posisi.
+                if (event.getPointerId(event.actionIndex) == activePointerId) {
+                    val next = if (event.actionIndex == 0) 1 else 0
+                    if (next < event.pointerCount) {
+                        activePointerId = event.getPointerId(next)
+                        lastDragX = event.getX(next) / density
+                        lastDragAtMs = event.eventTime
+                        yawVelocity = 0f
+                    }
+                }
+                return true
+            }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 val wasDragging = dragging
                 dragging = false
-                if (wasDragging && event.actionMasked == MotionEvent.ACTION_UP) {
+                activePointerId = MotionEvent.INVALID_POINTER_ID
+                if (event.actionMasked == MotionEvent.ACTION_CANCEL) {
+                    yawVelocity = 0f
+                } else if (wasDragging) {
                     val dx = event.x / density - downX
                     val dy = event.y / density - downY
                     if (PetGesture.isTap(dx, dy, event.eventTime - downAtMs)) {
                         yawVelocity = 0f
+                        performClick()
                         if (trickMode == 0) onEmote?.invoke()
                         randomTrick()
                         renderAccum = 1f
-                    } else if (abs(yawVelocity) > 6f) {
+                    } else if (event.eventTime - lastDragAtMs > 80L) {
+                        // Drag berhenti dl baru lepas: ga ada fling basi.
+                        yawVelocity = 0f
+                    } else {
                         yawVelocity = yawVelocity.coerceIn(-6f, 6f)
                     }
                 }
@@ -244,6 +280,11 @@ class PetInfoView(context: Context) : View(context), Choreographer.FrameCallback
             }
         }
         return super.onTouchEvent(event)
+    }
+
+    override fun performClick(): Boolean {
+        super.performClick()
+        return true
     }
 
     // ---------- loop render ----------
@@ -304,14 +345,20 @@ class PetInfoView(context: Context) : View(context), Choreographer.FrameCallback
         val generation = renderGeneration
         renderBusy = true
         ensureRenderHandler().post {
+          try {
             val renderStartNs = System.nanoTime()
             buffer.clear()
             // fine=0: tanpa supersampling 2x, AA tepi analitik
             // dr jarak kontur, jd upscale tetep mulus.
-            val packed = Pitterpat.render(
-                idx, scale, 0, mode, t, yawSnap,
-                0f, 0f, 0f, 0f, eye, 0f, stepDt, buffer
-            )
+            // Native stage bersama ladang: render diserialisasi
+            // biar memcpy shim ga balapan realloc render sebelah
+            // pas transisi buka/tutup info (audit 1.16).
+            val packed = synchronized(Pitterpat) {
+                Pitterpat.render(
+                    idx, scale, 0, mode, t, yawSnap,
+                    0f, 0f, 0f, 0f, eye, 0f, stepDt, buffer
+                )
+            }
             if (packed != 0 && generation == renderGeneration) {
                 val w = packed shr 16
                 val h = packed and 0xFFFF
@@ -339,7 +386,11 @@ class PetInfoView(context: Context) : View(context), Choreographer.FrameCallback
             // naik lg klo longgar, lantai 80% skala awal.
             val renderMs = (System.nanoTime() - renderStartNs) / 1e6f
             pace.onRender(renderMs, fps, maxScale)
+          } finally {
+            // Exception apa pun ga boleh nyangkut renderBusy:
+            // sprite beku selamanya klo ga di-reset.
             renderBusy = false
+          }
         }
     }
 
@@ -351,7 +402,9 @@ class PetInfoView(context: Context) : View(context), Choreographer.FrameCallback
         // gambar sprite, ga bikin shader/parse warna tiap frame.
         var bg = bgBitmap
         if (bg == null || bg.width != width || bg.height != height) {
+            val old = bg
             bg = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            if (old != null && old !== bg) old.recycle()
             val bgCanvas = Canvas(bg)
             bgCanvas.scale(density, density)
             drawBackground(bgCanvas, width / density, height / density)
@@ -365,17 +418,14 @@ class PetInfoView(context: Context) : View(context), Choreographer.FrameCallback
         canvas.scale(density, density)
         val cx = w / 2f
         val groundY = h * GROUND_FRACTION
-        val spriteW = w * SPRITE_WIDTH_FRACTION
+        val spriteW = spriteWidthDp(w, h)
         val spriteH = spriteW * 2.35f / 2.5f
         // Sprite gede di tengah, kaki di groundY.
         sprite?.let { bmp ->
             val left = cx - spriteW / 2f
             val top = groundY - spriteH * 0.74f
-            canvas.drawBitmap(
-                bmp, null,
-                RectF(left, top, left + spriteW, top + spriteH),
-                spritePaint
-            )
+            destRect.set(left, top, left + spriteW, top + spriteH)
+            canvas.drawBitmap(bmp, null, destRect, spritePaint)
         }
         canvas.restore()
     }
@@ -396,7 +446,7 @@ class PetInfoView(context: Context) : View(context), Choreographer.FrameCallback
 
         val cx = w / 2f
         val groundY = h * GROUND_FRACTION
-        val spriteW = w * SPRITE_WIDTH_FRACTION
+        val spriteW = spriteWidthDp(w, h)
         val spriteH = spriteW * 2.35f / 2.5f
 
         // Halo cahaya lembut di belakang sprite.
@@ -464,6 +514,14 @@ class PetInfoView(context: Context) : View(context), Choreographer.FrameCallback
     companion object {
         /** Lebar tampil sprite: 92% lebar layar. */
         const val SPRITE_WIDTH_FRACTION = 0.92f
+
+        /**
+         * Lebar sprite dibatasi tinggi jg: di landscape sprite
+         * 92% lebar = tinggi lewat layar + kepotong panel/back
+         * (audit 1.16). Portrait Mi 9T ga berubah.
+         */
+        fun spriteWidthDp(wDp: Float, hDp: Float): Float =
+            min(wDp * SPRITE_WIDTH_FRACTION, hDp * 0.78f / 0.94f)
         /** Garis tanah sprite/shadow, di antara back + panel. */
         const val GROUND_FRACTION = 0.63f
     }

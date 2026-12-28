@@ -113,6 +113,9 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
     fun setField(id: String) {
         val v = FieldCatalog.validateField(id)
         if (v == currentField && backdrop != null) return
+        // Ganti field di tengah event: event diakhiri bersih,
+        // hewan ga ke-snap keluar collider field baru.
+        if (evCur != null) endEvent()
         currentField = v
         footprints.clear()
         if (W > 0f) paintBackdrop()
@@ -123,13 +126,27 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
 
     fun setWeatherLock(id: String?) {
         weatherLock = WeatherLock.validate(id)
-        weatherLock?.let { setWeather(it) }
+        if (weatherLock != null) setWeather(weatherLock!!)
+        else env.weatherIn = min(env.weatherIn, 5f)
         invalidate()
     }
 
     fun setTimeLock(hour: Float?) {
+        val prev = env.hour
         timeLockHour = hour?.let { TimeLock.validateHour(it) }
         timeLockHour?.let { env.hour = it }
+        // Lompat jam lewat mark bangun/tidur tetep memicu
+        // pending-nya, sama kek siklus jalan sendiri.
+        if (crossedMark(prev, env.hour, 6.3f)) {
+            animals.forEachIndexed { i, a ->
+                env.pending.add(Pending(env.clock + i * 1.3f + rnd.nextFloat(), a.id, "wake"))
+            }
+        }
+        if (crossedMark(prev, env.hour, 19.6f)) {
+            animals.shuffled(rnd).take(3).forEachIndexed { i, a ->
+                env.pending.add(Pending(env.clock + i * 2f + rnd.nextFloat() * 2f, a.id, "sleep"))
+            }
+        }
         invalidate()
     }
 
@@ -317,10 +334,12 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
     private val snowBitmap by lazy { radialBitmap(255, 255, 255, 0.5f) }
 
     /** Gambar [bmp] sbg ellipse pusat ([cx],[cy]) radius ([rx],[ry]). */
+    private val radialRect = RectF()
     private fun drawRadial(c: Canvas, bmp: Bitmap, cx: Float, cy: Float,
                            rx: Float, ry: Float, alpha: Float) {
         gradientPaint.alpha = (alpha.coerceIn(0f, 1f) * 255).roundToInt()
-        c.drawBitmap(bmp, null, RectF(cx - rx, cy - ry, cx + rx, cy + ry), gradientPaint)
+        radialRect.set(cx - rx, cy - ry, cx + rx, cy + ry)
+        c.drawBitmap(bmp, null, radialRect, gradientPaint)
         gradientPaint.alpha = 255
     }
 
@@ -344,7 +363,9 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
         val props = mutableListOf<FieldPaint.Prop>()
         FieldPaint.paint(b, W, H, currentField, props, density)
         fieldProps = props
+        val old = backdrop
         backdrop = bmp
+        if (old != null && old !== bmp) old.recycle()
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -514,6 +535,24 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
 
     // ---------- trick asli upstream ----------
     companion object {
+        private val DARK_KEYS = arrayOf(
+            floatArrayOf(0f, 1f), floatArrayOf(4.5f, 1f), floatArrayOf(6f, 0.55f),
+            floatArrayOf(7.5f, 0.12f), floatArrayOf(9f, 0f), floatArrayOf(17f, 0f),
+            floatArrayOf(18.5f, 0.28f), floatArrayOf(19.8f, 0.72f),
+            floatArrayOf(21f, 1f), floatArrayOf(24f, 1f)
+        )
+        private val GOLDEN_KEYS = arrayOf(
+            floatArrayOf(0f, 0f), floatArrayOf(5.5f, 0.2f), floatArrayOf(6.5f, 1f),
+            floatArrayOf(8f, 0.25f), floatArrayOf(10f, 0f), floatArrayOf(16.5f, 0f),
+            floatArrayOf(18.3f, 1f), floatArrayOf(19.5f, 0.35f),
+            floatArrayOf(20.5f, 0f), floatArrayOf(24f, 0f)
+        )
+        private val SEASON_TINTS = mapOf(
+            "spring" to Color.argb(26, 168, 242, 168),
+            "summer" to Color.argb(23, 52, 176, 84),
+            "autumn" to Color.argb(43, 242, 150, 52),
+            "winter" to Color.argb(97, 236, 246, 255)
+        )
         const val MODE_IDLE = 0
         const val MODE_WALK = 1
         const val MODE_SLEEP = 16
@@ -534,10 +573,11 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
 
     private fun trickSeconds(a: Animal, mode: Int): Float {
         val secs = Pitterpat.moveSeconds(a.def.idx, mode)
-        return if (secs != 0f) secs else 3f
+        return if (secs.isFinite() && secs != 0f) secs else 3f
     }
 
     private fun startTrick(a: Animal, moveIdx: Int) {
+        if (a.trick != null) return
         val mode = if (moveIdx >= 8) MODE_HIDE else MODE_TRICK + moveIdx
         val secs = trickSeconds(a, mode)
         a.lastMove = moveIdx
@@ -598,7 +638,7 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
     private val seasonNames = arrayOf("spring", "summer", "autumn", "winter")
     private val weatherNames = arrayOf("clear", "cloudy", "drizzle", "rain", "windy", "foggy")
 
-    private class Pending(val at: Float, val id: String, val kind: String)
+    private class Pending(var at: Float, val id: String, val kind: String)
 
     private inner class Env {
         var clock = 0f
@@ -640,23 +680,9 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
         return keys[keys.size - 1][1]
     }
 
-    private fun envDarkness() = keyLerp(
-        arrayOf(
-            floatArrayOf(0f, 1f), floatArrayOf(4.5f, 1f), floatArrayOf(6f, 0.55f),
-            floatArrayOf(7.5f, 0.12f), floatArrayOf(9f, 0f), floatArrayOf(17f, 0f),
-            floatArrayOf(18.5f, 0.28f), floatArrayOf(19.8f, 0.72f),
-            floatArrayOf(21f, 1f), floatArrayOf(24f, 1f)
-        ), env.hour
-    )
+    private fun envDarkness() = keyLerp(DARK_KEYS, env.hour)
 
-    private fun envGolden() = keyLerp(
-        arrayOf(
-            floatArrayOf(0f, 0f), floatArrayOf(5.5f, 0.2f), floatArrayOf(6.5f, 1f),
-            floatArrayOf(8f, 0.25f), floatArrayOf(10f, 0f), floatArrayOf(16.5f, 0f),
-            floatArrayOf(18.3f, 1f), floatArrayOf(19.5f, 0.35f),
-            floatArrayOf(20.5f, 0f), floatArrayOf(24f, 0f)
-        ), env.hour
-    )
+    private fun envGolden() = keyLerp(GOLDEN_KEYS, env.hour)
 
     private fun seasonW(name: String) = env.seasonWeights[name] ?: 0f
     private fun weatherW(name: String) = env.weatherWeights[name] ?: 0f
@@ -706,7 +732,7 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
     }
 
     private fun blendWeights(weights: MutableMap<String, Float>, target: String, rate: Float) {
-        for (k in weights.keys.toList()) {
+        for (k in weights.keys) {
             val goal = if (k == target) 1f else 0f
             var v = (weights[k] ?: 0f) + (goal - (weights[k] ?: 0f)) * min(1f, rate)
             if (abs(goal - v) < 0.002f) v = goal
@@ -741,15 +767,19 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
         env.pending.removeAll { p ->
             if (env.clock < p.at) false else {
                 val a = byId(p.id)
-                if (a.trick == null && evCur == null) {
+                if (a.trick != null || evCur != null) {
+                    // Sibuk: antri ulang, jangan dibuang.
+                    p.at = env.clock + 5f
+                    false
+                } else {
                     if (p.kind == "wake" && a.state == "sleep") {
                         a.state = "idle"; a.timer = 2f
                         startTrick(a, wakeMove[a.id]!!)
                     } else if (p.kind == "sleep" && (a.state == "idle" || a.state == "sit")) {
                         setState(a, "sleep")
                     }
+                    true
                 }
-                true
             }
         }
         env.weatherIn -= dt
@@ -796,6 +826,28 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
             (1 - envDarkness()) * (1 - precipW())
     )
 
+    private fun paintRainbow(c: Canvas) {
+        val progress = 1f - env.rainbow / 18f
+        val alpha = sin(progress * PI.toFloat()) * 0.5f * (1 - envDarkness())
+        if (alpha > 0.01f) {
+            val colors = arrayOf("#f28b82", "#fbbc7a", "#fde68a", "#a7d7a0", "#93c5e8", "#b7a6e3")
+            val cx = W / 2; val cy = fy(1.08f)
+            val radius = min(W * 0.64f, H * 0.78f)
+            paint.style = Paint.Style.STROKE
+            paint.strokeCap = Paint.Cap.ROUND
+            paint.strokeWidth = baseW * 0.05f
+            colors.forEachIndexed { ci, color ->
+                paint.color = hex(color)
+                paint.alpha = (alpha * 255).roundToInt()
+                val r = radius - ci * baseW * 0.052f
+                c.drawArc(RectF(cx - r, cy - r * 1.8f, cx + r, cy + r * 1.8f),
+                    180f, 180f, false, paint)
+            }
+            paint.alpha = 255
+            paint.style = Paint.Style.FILL
+        }
+    }
+
     private fun paintEnvGround(c: Canvas) {
         // Bayangan awan efek (default mati): gumpalan lobed jalan
         // pelan, makin pekat mendung, tetep tipis pas malam.
@@ -833,18 +885,18 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
             }
             paint.alpha = 255
         }
+        // Pelangi sesudah hujan: semua field kecuali Kota
+        // Berkabut (sama kek Space), bkn cm rumput/bunga.
+        if (env.rainbow > 0 && currentField != "tandus") {
+            paintRainbow(c)
+        }
         // Dekor musim (bunga/daun/petak salju) cm field rumput;
         // field lain warnanya sendiri, ga ditimpa tint musim.
         if (currentField != "rumput" && currentField != "bunga") {
             paint.alpha = 255
             return
         }
-        val tints = mapOf(
-            "spring" to rgba(168, 242, 168, 0.10f),
-            "summer" to rgba(52, 176, 84, 0.09f),
-            "autumn" to rgba(242, 150, 52, 0.17f),
-            "winter" to rgba(236, 246, 255, 0.38f)
-        )
+        val tints = SEASON_TINTS
         for (name in seasonNames) {
             val wgt = seasonW(name)
             if (wgt < 0.02f) continue
@@ -893,27 +945,6 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
                 val x = hx * W; val y = hy.pow(1.15f) * H
                 val rx = (26f + hx * 60f) * (0.4f + y / H)
                 drawRadial(c, snowBitmap, x, y, rx, rx * 0.34f, winter)
-            }
-        }
-        if (env.rainbow > 0) {
-            val progress = 1f - env.rainbow / 18f
-            val alpha = sin(progress * PI.toFloat()) * 0.5f * (1 - envDarkness())
-            if (alpha > 0.01f) {
-                val colors = arrayOf("#f28b82", "#fbbc7a", "#fde68a", "#a7d7a0", "#93c5e8", "#b7a6e3")
-                val cx = W / 2; val cy = fy(1.08f)
-                val radius = min(W * 0.64f, H * 0.78f)
-                paint.style = Paint.Style.STROKE
-                paint.strokeCap = Paint.Cap.ROUND
-                paint.strokeWidth = baseW * 0.05f
-                colors.forEachIndexed { ci, color ->
-                    paint.color = hex(color)
-                    paint.alpha = (alpha * 255).roundToInt()
-                    val r = radius - ci * baseW * 0.052f
-                    c.drawArc(RectF(cx - r, cy - r * 1.8f, cx + r, cy + r * 1.8f),
-                        180f, 180f, false, paint)
-                }
-                paint.alpha = 255
-                paint.style = Paint.Style.FILL
             }
         }
     }
@@ -1028,8 +1059,14 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
                 drawRadial(c, fogBitmap, x, y, fr, fr * 0.30f, fogW)
             }
         }
-        // Di Ladang Salju hujan turun jd salju.
-        val winter = if (currentField == "salju") 1f else seasonW("winter")
+        // Hujan jd salju pas musim winter (desain Space, semua
+        // field) + selalu di Ladang Salju. Kota Berkabut cm
+        // abu, salju ga ikut turun di sana.
+        val winter = when (currentField) {
+            "salju" -> 1f
+            "tandus" -> 0f
+            else -> seasonW("winter")
+        }
         val rainA = precipW() * (1 - winter)
         val snowA = precipW() * winter
         if (rainA > 0.02f) {
@@ -1068,7 +1105,7 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
                 c.drawCircle(x, y, 1.4f + hx * 2.4f, paint)
             }
         }
-        val windW = weatherW("windy")
+        val windW = if (currentField == "tandus") 0f else weatherW("windy")
         if (windW > 0.02f) {
             val windColors = when {
                 seasonW("autumn") > 0.5f -> arrayOf("#e8833a", "#f2b04a", "#d95f43", "#c9e88a")
@@ -1390,19 +1427,8 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
         }
         a.state = "walk"
         var dhx = dx / dist; var dhy = dyWorld / dist
-        // Fisik objek: heading dibelokin ngelilingi collider
-        // (repulsi + geser tangen), resolve keras di bawah.
-        for (prop in fieldProps) for (col in prop.colliders) {
-            val nearX = if (col.segment) col.x.coerceIn(min(col.x, col.x2), max(col.x, col.x2)) else col.x
-            val ox = a.x - nearX; val oy = (a.y - col.y) / 0.45f
-            val od = hypot(ox, oy)
-            val near = bodyRadius(a) + col.r + baseW * 0.22f
-            if (od > 0.001f && od < near) {
-                val push = (near - od) / near * 1.1f
-                dhx += (ox / od) * push - (oy / od) * push * 0.55f
-                dhy += (oy / od) * push + (ox / od) * push * 0.55f
-            }
-        }
+        val avoid = avoidProps(a, dhx, dhy)
+        dhx = avoid[0]; dhy = avoid[1]
         val dl2 = hypot(dhx, dhy).let { if (it == 0f) 1f else it }
         a.thx = dhx / dl2; a.thy = dhy / dl2
         steerHeading(a, dt, if (speedK > 1.15f) 6.6f else 5.2f)
@@ -1418,6 +1444,30 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
         a.y = a.y.coerceIn(fieldTop, fieldBottom)
         a.walkPhase += dt * a.speedNow / max(30f, baseW * depthScale(a.y)) * 7.5f
         return dist
+    }
+
+    /**
+     * Heading dibelokin ngelilingi collider objek (repulsi +
+     * geser tangen), dipake event + jalan bebas. Titik
+     * terdekat segmen pagar = x hewan diklem ke segmen, bkn
+     * endpoint kiri (bug steering audit 1.16).
+     */
+    private fun avoidProps(a: Animal, dhx0: Float, dhy0: Float): FloatArray {
+        var dhx = dhx0; var dhy = dhy0
+        for (prop in fieldProps) for (col in prop.colliders) {
+            val nearX = if (col.segment)
+                a.x.coerceIn(min(col.x, col.x2), max(col.x, col.x2))
+            else col.x
+            val ox = a.x - nearX; val oy = (a.y - col.y) / 0.45f
+            val od = hypot(ox, oy)
+            val near = bodyRadius(a) + col.r + baseW * 0.22f
+            if (od > 0.001f && od < near) {
+                val push = (near - od) / near * 1.1f
+                dhx += (ox / od) * push - (oy / od) * push * 0.55f
+                dhy += (oy / od) * push + (ox / od) * push * 0.55f
+            }
+        }
+        return floatArrayOf(dhx, dhy)
     }
 
     private fun controlAnimal(a: Animal, dt: Float) {
@@ -1512,6 +1562,9 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
     }
 
     private fun updateAnimal(a: Animal, dt: Float) {
+        if (evCur != null && a.trick != null) {
+            a.leanAmt = 0f; a.eyeK = 1f; a.lookUp = 0f
+        }
         if (evCur == null) {
             val gust = 0.55f + 0.45f * sin(env.clock * 1.7f + a.phase * 2f)
             a.leanAmt = 0.24f * weatherW("windy") * gust
@@ -1560,6 +1613,8 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
                         dhy += (oy / od) * push
                     }
                 }
+                val avoid = avoidProps(a, dhx, dhy)
+                dhx = avoid[0]; dhy = avoid[1]
                 val dl = hypot(dhx, dhy).let { if (it == 0f) 1f else it }
                 a.thx = dhx / dl; a.thy = dhy / dl
                 steerHeading(a, dt, if (a.id == "alex") 6.8f else 5.2f)
@@ -1729,15 +1784,20 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
     }
 
     private fun runRenderJobs(jobs: List<RenderJob>, fps: Int) {
+      try {
         val batchStartNs = System.nanoTime()
         for (job in jobs) {
             val a = job.animal
             a.buffer.clear()
-            val packed = Pitterpat.render(
-                a.def.idx, job.scale, job.fine, job.mode, job.t, job.yaw, job.sit,
-                job.lean, job.headYaw, job.headPitch, job.eye, job.aux,
-                job.dt, a.buffer
-            )
+            // Serialisasi sm render screen info: stage native
+            // bersama, memcpy shim ga boleh balapan realloc.
+            val packed = synchronized(Pitterpat) {
+                Pitterpat.render(
+                    a.def.idx, job.scale, job.fine, job.mode, job.t, job.yaw, job.sit,
+                    job.lean, job.headYaw, job.headPitch, job.eye, job.aux,
+                    job.dt, a.buffer
+                )
+            }
             if (packed != 0) {
                 val w = packed shr 16
                 val h = packed and 0xFFFF
@@ -1765,13 +1825,18 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
                 bmp.prepareToDraw()
                 a.sprite = bmp
             }
-            a.drift = if (job.tricking) Pitterpat.drift(a.def.idx) else 0f
+            // Drift cm nempel klo trick-nya masi yg sama.
+            a.drift = if (job.tricking && a.trick?.mode == job.mode)
+                synchronized(Pitterpat) { Pitterpat.drift(a.def.idx) }
+            else 0f
         }
         // Biaya batch penuh buat pace: fine/sharp batch
         // berikutnya ngikutin budget FPS pilihan.
         pace.onBatch((System.nanoTime() - batchStartNs) / 1e6f, fps)
         spriteRenderCount++
+      } finally {
         renderBusy = false
+      }
     }
 
     private fun updatePets(t: Float, dt: Float) {
@@ -2051,12 +2116,23 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
         paint.shader = null; paint.alpha = 255
     }
 
-    private val thumbCache = mutableMapOf<String, Pair<Bitmap, Bitmap>>()
+    private val thumbCache = mutableMapOf<String, Bitmap>()
+    private val thumbRect = RectF()
     private fun reflectionThumb(a: Animal, src: Bitmap): Bitmap {
-        thumbCache[a.id]?.let { if (it.first === src) return it.second }
-        val thumb = Bitmap.createScaledBitmap(src,
-            max(2, src.width / 4), max(2, src.height / 4), true)
-        thumbCache[a.id] = src to thumb
+        // Bitmap thumb per hewan dipake ulang: isi ulang diskala
+        // tiap frame, tanpa alokasi createScaledBitmap beruntun.
+        val tw = max(2, src.width / 4); val th = max(2, src.height / 4)
+        var thumb = thumbCache[a.id]
+        if (thumb == null || thumb.width != tw || thumb.height != th) {
+            val old = thumb
+            thumb = Bitmap.createBitmap(tw, th, Bitmap.Config.ARGB_8888)
+            thumbCache[a.id] = thumb
+            old?.recycle()
+        }
+        val c = Canvas(thumb)
+        thumbRect.set(0f, 0f, tw.toFloat(), th.toFloat())
+        c.drawBitmap(src, null, thumbRect, spritePaint)
+        thumb.prepareToDraw()
         return thumb
     }
 
@@ -2139,7 +2215,7 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
         canvas.drawCircle(0f, 0f, shRx, paint)
         paint.shader = null
         canvas.restore()
-        val bmp = a.sprite ?: return
+        val bmp = bmp0 ?: return
         fun snapWorldX(wx: Float): Float {
             val screenDp = (wx - camCx) * camZoom + W / 2f
             val snapped = (screenDp * density).roundToInt() / density
@@ -2185,9 +2261,12 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
     // sbg tanda ngisi; lepas sblm 1 detik batal balik normal).
     // Pas fokus, pencet layar di mana aja = keluar zoom.
     // Tanpa toast.
+    private var pressPointerId = MotionEvent.INVALID_POINTER_ID
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                pressPointerId = event.getPointerId(0)
                 if (focused != null) {
                     clearPetFocus()
                     return true
@@ -2216,21 +2295,31 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
                 return true
             }
             MotionEvent.ACTION_MOVE -> {
+                val idx = event.findPointerIndex(pressPointerId)
+                if (idx < 0) return true
                 // Jari geser jauh dr titik teken = batalin tahan,
                 // kamera balik halus ke normal.
                 if (pressAnimal != null &&
                     hypot(
-                        event.x / density - pressDownX,
-                        event.y / density - pressDownY
+                        event.getX(idx) / density - pressDownX,
+                        event.getY(idx) / density - pressDownY
                     ) > 56f
                 ) {
                     pressAnimal = null
                 }
                 return true
             }
+            MotionEvent.ACTION_POINTER_UP -> {
+                if (event.getPointerId(event.actionIndex) == pressPointerId) {
+                    pressAnimal = null
+                    pressPointerId = MotionEvent.INVALID_POINTER_ID
+                }
+                return true
+            }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 val a = pressAnimal
                 pressAnimal = null
+                pressPointerId = MotionEvent.INVALID_POINTER_ID
                 if (a != null && focused == null &&
                     event.actionMasked == MotionEvent.ACTION_UP
                 ) {

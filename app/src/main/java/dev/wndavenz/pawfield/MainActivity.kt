@@ -39,6 +39,10 @@ class MainActivity : Activity() {
     private var fieldDialogOpen = false
     private var insetTop = 0
     private var insetBottom = 0
+    private var insetLeft = 0
+    private var insetRight = 0
+    private var rootRef: FrameLayout? = null
+    private var activeDialog: AlertDialog? = null
     private lateinit var prefsRef: android.content.SharedPreferences
     private val debugHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private var debugStatusView: TextView? = null
@@ -55,7 +59,6 @@ class MainActivity : Activity() {
             }
         }
     }
-    private val fpsButtons = mutableMapOf<Int, TextView>()
     private lateinit var audio: AudioEngine
     private val envHandler = android.os.Handler(
         android.os.Looper.getMainLooper()
@@ -100,6 +103,12 @@ class MainActivity : Activity() {
         prefsRef = prefs
         field.setField(FieldCatalog.validateField(
             prefs.getString("field_id", FieldCatalog.DEFAULT_FIELD)))
+        field.setWeatherLock(WeatherLock.validate(
+            prefs.getString("weather_lock", null)))
+        if (prefs.contains("time_lock")) {
+            field.setTimeLock(TimeLock.validateHour(
+                prefs.getFloat("time_lock", 12f)))
+        }
         field.setFx(FxSettings(
             cloudShadow = prefs.getBoolean("fx_cloudShadow", false),
             rim = prefs.getBoolean("fx_rim", false),
@@ -109,6 +118,7 @@ class MainActivity : Activity() {
             reflection = prefs.getBoolean("fx_reflection", false)
         ))
         val root = FrameLayout(this)
+        rootRef = root
         // Opt-out Force Dark buat seluruh pohon view (gear, panel
         // pengaturan + lisensi, dialog): inversi mode malam sistem/MIUI ngubah
         // warna pastel jd gelap + outline sprite jd putih di
@@ -126,7 +136,8 @@ class MainActivity : Activity() {
         // dialog info pet ada di atas scrim, tetep bs dipencet.
         settingsScrim = View(this).apply {
             visibility = View.GONE
-            contentDescription = "Tutup pengaturan"
+            importantForAccessibility =
+                View.IMPORTANT_FOR_ACCESSIBILITY_NO
             setOnClickListener { setSettingsPanelOpen(false) }
         }
         root.addView(settingsScrim, FrameLayout.LayoutParams(-1, -1))
@@ -135,7 +146,7 @@ class MainActivity : Activity() {
         // buat milih FPS sprite 30/45/60 + lisensi/kredit GPL.
         // Ladang bersih tanpa pill kredit (permintaan pemilik
         // 2026-12-28). Tanpa toast.
-        settingsPanel = buildSettingsPanel(prefs)
+        settingsPanel = buildSettingsPanel()
         val panelLp = FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.END)
         panelLp.setMargins(dp(10), dp(10), dp(10), dp(10))
         root.addView(settingsPanel, panelLp)
@@ -153,7 +164,7 @@ class MainActivity : Activity() {
                 )
             }
         }
-        val gearLp = FrameLayout.LayoutParams(dp(38), dp(38), Gravity.TOP or Gravity.END)
+        val gearLp = FrameLayout.LayoutParams(dp(48), dp(48), Gravity.TOP or Gravity.END)
         gearLp.setMargins(dp(10), dp(10), dp(10), 0)
         root.addView(gearButton, gearLp)
 
@@ -168,8 +179,8 @@ class MainActivity : Activity() {
             contentDescription = "Field Tambahan"
             setOnClickListener { showFieldDialog() }
         }
-        val fieldLp = FrameLayout.LayoutParams(dp(38), dp(38), Gravity.TOP or Gravity.END)
-        fieldLp.setMargins(dp(10), dp(54), dp(10), 0)
+        val fieldLp = FrameLayout.LayoutParams(dp(48), dp(48), Gravity.TOP or Gravity.END)
+        fieldLp.setMargins(dp(10), dp(64), dp(10), 0)
         root.addView(fieldButton, fieldLp)
 
         // Kotak dialog ngambang info pet: muncul pas kamera
@@ -516,9 +527,7 @@ class MainActivity : Activity() {
      * ganti jd pengaturan itu + tombol kembali. Field
      * Tambahan tetep tombol misah di luar panel.
      */
-    private fun buildSettingsPanel(
-        prefs: android.content.SharedPreferences
-    ): LinearLayout {
+    private fun buildSettingsPanel(): LinearLayout {
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
@@ -562,7 +571,11 @@ class MainActivity : Activity() {
                 setPadding(dp(12), dp(8), dp(12), dp(8))
                 background = pill(if (selected) Color.rgb(125, 190, 140)
                     else Color.argb(160, 226, 240, 222))
-                setTextColor(if (selected) Color.WHITE else Color.rgb(62, 92, 70))
+                setTextColor(if (selected) Color.rgb(30, 58, 38)
+                    else Color.rgb(62, 92, 70))
+                if (android.os.Build.VERSION.SDK_INT >= 30) {
+                    stateDescription = if (selected) "terpilih" else null
+                }
                 setOnClickListener { audio.playSfx(AudioAssets.UI_CLICK); onPick(i) }
             }
             val lp = LinearLayout.LayoutParams(-2, -2)
@@ -572,7 +585,10 @@ class MainActivity : Activity() {
         return row
     }
 
-    private fun showSettingsPage(page: String?) {
+    private fun showSettingsPage(page: String?, preserveScroll: Boolean = false) {
+        val prevScrollY = if (preserveScroll) {
+            (settingsPanelRef.getChildAt(0) as? ScrollView)?.scrollY ?: 0
+        } else 0
         settingsPage = page
         val panel = settingsPanelRef
         panel.removeAllViews()
@@ -582,8 +598,16 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
         }
         scroll.addView(content)
-        val maxPanelH = (resources.displayMetrics.heightPixels * 0.74f).toInt()
-        panel.addView(scroll, LinearLayout.LayoutParams(dp(292), maxPanelH))
+        // Ukuran dr window skrng (bkn display penuh): rotasi /
+        // split-screen ga bikin panel kepotong (audit 1.16).
+        val winW = rootRef?.width?.takeIf { it > 0 }
+            ?: resources.displayMetrics.widthPixels
+        val winH = rootRef?.height?.takeIf { it > 0 }
+            ?: resources.displayMetrics.heightPixels
+        val panelW = minOf(dp(292), winW - dp(52)).coerceAtLeast(dp(200))
+        val maxPanelH = (winH * 0.74f).toInt()
+        panel.addView(scroll, LinearLayout.LayoutParams(panelW, maxPanelH))
+        if (prevScrollY > 0) scroll.post { scroll.scrollTo(0, prevScrollY) }
         if (page == null) {
             content.addView(panelTitle("Pengaturan"))
             val titles = listOf(
@@ -632,7 +656,8 @@ class MainActivity : Activity() {
             textSize = 13.5f
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
             setTextColor(Color.rgb(96, 122, 102))
-            setPadding(0, 0, 0, dp(6))
+            setPadding(0, dp(12), 0, dp(12))
+            minHeight = dp(48)
             setOnClickListener {
                 audio.playSfx(AudioAssets.UI_CLICK)
                 showSettingsPage(null)
@@ -657,22 +682,26 @@ class MainActivity : Activity() {
             val fps = FpsSetting.OPTIONS[i]
             field.spriteFps = fps
             prefs.edit().putInt(FpsSetting.PREF_KEY, fps).apply()
-            showSettingsPage("umum")
+            showSettingsPage("umum", preserveScroll = true)
         })
         content.addView(volumeSliderRow(
             label = "Volume musik", initial = audio.musicVolume,
             onChange = { value ->
                 audio.musicVolume = value
-                prefs.edit().putInt(VolumeSetting.PREF_KEY_MUSIC, value).apply()
                 audio.onVolumesChanged()
+            },
+            onPersist = { value ->
+                prefs.edit().putInt(VolumeSetting.PREF_KEY_MUSIC, value).apply()
             }
         ))
         content.addView(volumeSliderRow(
             label = "Volume sfx", initial = audio.sfxVolume,
             onChange = { value ->
                 audio.sfxVolume = value
-                prefs.edit().putInt(VolumeSetting.PREF_KEY_SFX, value).apply()
                 audio.onVolumesChanged()
+            },
+            onPersist = { value ->
+                prefs.edit().putInt(VolumeSetting.PREF_KEY_SFX, value).apply()
             },
             onRelease = { audio.playSfx(AudioAssets.UI_CLICK) }
         ))
@@ -741,7 +770,7 @@ class MainActivity : Activity() {
             "Semua mati" to (field.fx.onCount == 0)
         )) { i ->
             field.setFx(FxSettings.all(i == 0)); saveFx()
-            showSettingsPage("efek")
+            showSettingsPage("efek", preserveScroll = true)
         })
     }
 
@@ -756,7 +785,12 @@ class MainActivity : Activity() {
                 label to (field.weatherLock == id)
             }) { i ->
                 field.setWeatherLock(chunk[i].first)
-                showSettingsPage("cuaca")
+                prefsRef.edit().apply {
+                    val id = chunk[i].first
+                    if (id == null) remove("weather_lock")
+                    else putString("weather_lock", id)
+                }.apply()
+                showSettingsPage("cuaca", preserveScroll = true)
             }
             val lp = LinearLayout.LayoutParams(-2, -2)
             lp.topMargin = dp(8)
@@ -773,7 +807,8 @@ class MainActivity : Activity() {
                     kotlin.math.abs(field.timeLockHour!! - hour) < 0.01f)
             }) { i ->
                 field.setTimeLock(chunk[i].second)
-                showSettingsPage("waktu")
+                prefsRef.edit().putFloat("time_lock", chunk[i].second).apply()
+                showSettingsPage("waktu", preserveScroll = true)
             }
             val lp = LinearLayout.LayoutParams(-2, -2)
             lp.topMargin = dp(8)
@@ -793,19 +828,21 @@ class MainActivity : Activity() {
                 override fun onProgressChanged(bar: SeekBar?, v: Int, fromUser: Boolean) {
                     if (fromUser) {
                         field.setTimeLock(v / 4f)
+                        prefsRef.edit().putFloat("time_lock", v / 4f).apply()
                         hourLabel.text = "Jam: ${TimeLock.clockLabel(v / 4f)} · " +
                             TimeLock.phaseLabel(v / 4f)
                     }
                 }
                 override fun onStartTrackingTouch(bar: SeekBar?) {}
-                override fun onStopTrackingTouch(bar: SeekBar?) { showSettingsPage("waktu") }
+                override fun onStopTrackingTouch(bar: SeekBar?) { showSettingsPage("waktu", preserveScroll = true) }
             })
         }, LinearLayout.LayoutParams(-1, -2))
         val autoRow = chipRow(listOf(
             "Jalan Otomatis" to (field.timeLockHour == null)
         )) {
             field.setTimeLock(null)
-            showSettingsPage("waktu")
+            prefsRef.edit().remove("time_lock").apply()
+            showSettingsPage("waktu", preserveScroll = true)
         }
         val lp = LinearLayout.LayoutParams(-2, -2); lp.topMargin = dp(8)
         content.addView(autoRow, lp)
@@ -845,7 +882,7 @@ class MainActivity : Activity() {
         }
         val stopRow = chipRow(listOf("Hentikan event" to false)) {
             field.debugStopEvent()
-            showSettingsPage("debug")
+            showSettingsPage("debug", preserveScroll = true)
         }
         val lp = LinearLayout.LayoutParams(-2, -2); lp.topMargin = dp(12)
         content.addView(stopRow, lp)
@@ -899,8 +936,10 @@ class MainActivity : Activity() {
             .create()
         dialog.setOnDismissListener {
             fieldDialogOpen = false
+            if (activeDialog === dialog) activeDialog = null
             updateFloatingButtons()
         }
+        activeDialog = dialog
         fieldDialogOpen = true
         updateFloatingButtons()
         dialog.show()
@@ -914,18 +953,40 @@ class MainActivity : Activity() {
     private class FieldPreviewView(
         context: android.content.Context, private val fieldId: String
     ) : View(context) {
+        // Preview di-cache bitmap: paint backdrop penuh cm
+        // sekali, scroll dialog tinggal blit (audit 1.16).
+        private var cache: android.graphics.Bitmap? = null
+        private val clipPath = android.graphics.Path()
+        private val clipRect = android.graphics.RectF()
+
         override fun onDraw(canvas: android.graphics.Canvas) {
-            val density = resources.displayMetrics.density
-            val wDp = width / density; val hDp = height / density
-            canvas.save()
-            val clip = android.graphics.Path()
-            clip.addRoundRect(
-                android.graphics.RectF(0f, 0f, width.toFloat(), height.toFloat()),
-                14f * density, 14f * density, android.graphics.Path.Direction.CW)
-            canvas.clipPath(clip)
-            canvas.scale(density, density)
-            FieldPaint.paint(canvas, wDp, hDp, fieldId, null, density)
-            canvas.restore()
+            if (width <= 0 || height <= 0) return
+            var bmp = cache
+            if (bmp == null || bmp.width != width || bmp.height != height) {
+                val old = bmp
+                bmp = android.graphics.Bitmap.createBitmap(
+                    width, height, android.graphics.Bitmap.Config.ARGB_8888)
+                val density = resources.displayMetrics.density
+                val c = android.graphics.Canvas(bmp)
+                clipRect.set(0f, 0f, width.toFloat(), height.toFloat())
+                clipPath.reset()
+                clipPath.addRoundRect(clipRect, 14f * density,
+                    14f * density, android.graphics.Path.Direction.CW)
+                c.clipPath(clipPath)
+                c.scale(density, density)
+                FieldPaint.paint(c, width / density, height / density,
+                    fieldId, null, density)
+                bmp.prepareToDraw()
+                cache = bmp
+                old?.recycle()
+            }
+            canvas.drawBitmap(bmp, 0f, 0f, null)
+        }
+
+        override fun onDetachedFromWindow() {
+            cache?.recycle()
+            cache = null
+            super.onDetachedFromWindow()
         }
     }
 
@@ -937,6 +998,7 @@ class MainActivity : Activity() {
         label: String,
         initial: Int,
         onChange: (Int) -> Unit,
+        onPersist: ((Int) -> Unit)? = null,
         onRelease: (() -> Unit)? = null
     ): LinearLayout {
         val column = LinearLayout(this).apply {
@@ -983,25 +1045,14 @@ class MainActivity : Activity() {
 
                     override fun onStartTrackingTouch(bar: SeekBar?) {}
                     override fun onStopTrackingTouch(bar: SeekBar?) {
+                        // Persist cm pas lepas, bkn tiap step drag.
+                        bar?.let { onPersist?.invoke(it.progress) }
                         onRelease?.invoke()
                     }
                 }
             )
         }, LinearLayout.LayoutParams(dp(250), -2))
         return column
-    }
-
-    private fun refreshFpsButtons() {
-        for ((fps, button) in fpsButtons) {
-            val selected = fps == field.spriteFps
-            button.background = pill(
-                if (selected) Color.rgb(125, 190, 140)
-                else Color.argb(160, 226, 240, 222)
-            )
-            button.setTextColor(
-                if (selected) Color.WHITE else Color.rgb(62, 92, 70)
-            )
-        }
     }
 
     /**
@@ -1032,17 +1083,44 @@ class MainActivity : Activity() {
         // malam field gelap, ikon gelap kurang kontras di
         // sana; trade-off dipilih mayoritas field terang,
         // bar tetep transparan tanpa scrim.
-        window.insetsController?.setSystemBarsAppearance(
-            WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
-                WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
-            WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
-                WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
-        )
-        root.setOnApplyWindowInsetsListener { _, insets ->
-            val bars = insets.getInsets(
-                WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars()
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            window.insetsController?.setSystemBarsAppearance(
+                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                    WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
+                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                    WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
             )
-            insetTop = bars.top; insetBottom = bars.bottom
+        } else {
+            // API 26-29: insetsController/getInsets(Type) blm
+            // ada (crash launch, audit 1.16). Jalur lama:
+            // layout fullscreen + ikon bar terang via flag.
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility =
+                View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or
+                    View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+        }
+        root.setOnApplyWindowInsetsListener { _, insets ->
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                val bars = insets.getInsets(
+                    WindowInsets.Type.statusBars() or
+                        WindowInsets.Type.navigationBars() or
+                        WindowInsets.Type.displayCutout()
+                )
+                insetTop = bars.top; insetBottom = bars.bottom
+                insetLeft = bars.left; insetRight = bars.right
+            } else {
+                @Suppress("DEPRECATION")
+                insetTop = insets.systemWindowInsetTop
+                @Suppress("DEPRECATION")
+                insetBottom = insets.systemWindowInsetBottom
+                @Suppress("DEPRECATION")
+                insetLeft = insets.systemWindowInsetLeft
+                @Suppress("DEPRECATION")
+                insetRight = insets.systemWindowInsetRight
+            }
             applyControlInsets()
             insets
         }
@@ -1052,18 +1130,26 @@ class MainActivity : Activity() {
     private fun applyControlInsets() {
         if (!::gearButton.isInitialized) return
         (gearButton.layoutParams as FrameLayout.LayoutParams).apply {
-            topMargin = insetTop + dp(10); gearButton.layoutParams = this
+            topMargin = insetTop + dp(10)
+            marginEnd = insetRight + dp(10)
+            gearButton.layoutParams = this
         }
         (fieldButton.layoutParams as FrameLayout.LayoutParams).apply {
-            topMargin = insetTop + dp(54); fieldButton.layoutParams = this
+            topMargin = insetTop + dp(64)
+            marginEnd = insetRight + dp(10)
+            fieldButton.layoutParams = this
         }
         (settingsPanel.layoutParams as FrameLayout.LayoutParams).apply {
             topMargin = insetTop + dp(10)
             bottomMargin = insetBottom + dp(10)
+            marginEnd = insetRight + dp(10)
             settingsPanel.layoutParams = this
         }
         (petDialog.layoutParams as FrameLayout.LayoutParams).apply {
-            bottomMargin = insetBottom + dp(22); petDialog.layoutParams = this
+            bottomMargin = insetBottom + dp(22)
+            marginStart = insetLeft + dp(16)
+            marginEnd = insetRight + dp(16)
+            petDialog.layoutParams = this
         }
         // Info screen: tombol kembali + panel nama inset aman
         // dr status bar/gesture bar, sprite tetep full.
@@ -1073,18 +1159,19 @@ class MainActivity : Activity() {
                 val lp = child.layoutParams as? FrameLayout.LayoutParams ?: continue
                 when (child.contentDescription?.toString()) {
                     "Kembali ke ladang" -> {
-                        lp.topMargin = insetTop + dp(14); child.layoutParams = lp
+                        lp.topMargin = insetTop + dp(14)
+                        lp.marginStart = insetLeft + dp(14)
+                        child.layoutParams = lp
                     }
                     "Panel info pet" -> {
-                        lp.bottomMargin = insetBottom + dp(22); child.layoutParams = lp
+                        lp.bottomMargin = insetBottom + dp(22)
+                        lp.marginStart = insetLeft + dp(16)
+                        lp.marginEnd = insetRight + dp(16)
+                        child.layoutParams = lp
                     }
                 }
             }
         }
-    }
-
-    override fun onWindowFocusChanged(hasFocus: Boolean) {
-        super.onWindowFocusChanged(hasFocus)
     }
 
     override fun onResume() {
@@ -1097,17 +1184,40 @@ class MainActivity : Activity() {
         audio.start()
         envHandler.removeCallbacks(envPoll)
         envHandler.post(envPoll)
+        // Ringkasan panel + poll debug segar lg abis background.
+        if (::settingsPanel.isInitialized &&
+            settingsPanel.visibility == View.VISIBLE
+        ) {
+            showSettingsPage(settingsPage, preserveScroll = true)
+        }
+    }
+
+    override fun onConfigurationChanged(
+        newConfig: android.content.res.Configuration
+    ) {
+        super.onConfigurationChanged(newConfig)
+        if (::settingsPanel.isInitialized &&
+            settingsPanel.visibility == View.VISIBLE
+        ) {
+            showSettingsPage(settingsPage, preserveScroll = true)
+        }
+        rootRef?.requestApplyInsets()
     }
 
     override fun onPause() {
         petInfoView.stop()
         field.pause()
         envHandler.removeCallbacks(envPoll)
+        debugHandler.removeCallbacks(debugPoll)
         audio.stop()
         super.onPause()
     }
 
     override fun onDestroy() {
+        debugHandler.removeCallbacks(debugPoll)
+        envHandler.removeCallbacks(envPoll)
+        activeDialog?.dismiss()
+        activeDialog = null
         audio.release()
         super.onDestroy()
     }
@@ -1120,7 +1230,7 @@ class MainActivity : Activity() {
             assets.open("audio-LICENSES.txt").bufferedReader().readText()
         }.getOrDefault("")
         val text = license + "\n\n" + audioCredits
-        AlertDialog.Builder(this)
+        activeDialog = AlertDialog.Builder(this)
             .setTitle("Pitterpat · GNU GPL v3")
             .setMessage(text)
             .setPositiveButton("Tutup", null)

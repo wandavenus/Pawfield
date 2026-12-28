@@ -70,18 +70,11 @@ jobs:
           export ANDROID_NDK_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/ndk/$NDK_VERSION"
           ./native/build-native.sh
 
-      # Configuration cache (Gradle docs: normal mode, problems=fail
-      # default; read-only is for CI without a persistent cache, but
-      # actions/cache persists .gradle/configuration-cache here, so
-      # normal mode is right). Keyed by build logic; Gradle itself
-      # invalidates entries whose inputs changed.
-      - name: Cache Gradle configuration cache
-        uses: actions/cache@v6
-        with:
-          path: .gradle/configuration-cache
-          key: gradle-config-cache-${{ hashFiles('**/*.gradle.kts', 'gradle/wrapper/gradle-wrapper.properties') }}
-          restore-keys: |
-            gradle-config-cache-
+      # Configuration cache ga di-cache antar run: env signing
+      # kebaca pas konfigurasi dan nilainya tercatat (terenkripsi)
+      # di cache itu; runner ephemeral, upload cache = risiko
+      # tanpa untung berarti. --configuration-cache tetep dipake
+      # di dlm satu run.
 
       - name: Unit tests
         run: ./gradlew :app:testDebugUnitTest --configuration-cache --stacktrace
@@ -91,11 +84,15 @@ jobs:
       - name: Decode fixed debug keystore
         env:
           KEYSTORE_BASE64: ${{ secrets.PAWFIELD_DEBUG_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.PAWFIELD_DEBUG_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.PAWFIELD_DEBUG_KEY_ALIAS }}
         run: |
-          if [ -z "$KEYSTORE_BASE64" ]; then
-            echo "::error::PAWFIELD_DEBUG_KEYSTORE_BASE64 secret is empty"
-            exit 1
-          fi
+          for v in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS; do
+            if [ -z "${!v}" ]; then
+              echo "::error::secret signing Pawfield kosong: $v"
+              exit 1
+            fi
+          done
           printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/pawfield-debug.keystore"
           chmod 600 "$RUNNER_TEMP/pawfield-debug.keystore"
 
@@ -115,3 +112,11 @@ jobs:
           name: pawfield-apk
           path: app/build/outputs/apk/release/*.apk
           if-no-files-found: error
+
+      # Mapping R8 buat baca stack trace release klo crash.
+      - name: Upload R8 mapping
+        uses: actions/upload-artifact@v7
+        with:
+          name: pawfield-r8-mapping
+          path: app/build/outputs/mapping/release/mapping.txt
+          if-no-files-found: warn

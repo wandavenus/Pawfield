@@ -42,7 +42,7 @@ class AudioEngine(private val context: Context) {
     private inline fun swallow(block: () -> Unit) {
         try {
             block()
-        } catch (_: Throwable) {
+        } catch (_: Exception) {
             // Sengaja ditelen, lihat komentar di atas.
         }
     }
@@ -69,25 +69,54 @@ class AudioEngine(private val context: Context) {
         var variant = -1
         var weight = 0f
         var target = 0f
+        private var retryAtMs = 0L
 
-        private fun newPlayer(): MediaPlayer? = runCatching {
-            MediaPlayer().apply {
-                setAudioAttributes(musicAttrs)
-                context.assets.openFd("audio/${variants[variant]}.ogg")
-                    .use { setDataSource(it.fileDescriptor, it.startOffset, it.length) }
-                setVolume(0f, 0f)
-                setOnCompletionListener { onCompleted(it) }
-                prepare()
+        private fun newPlayer(forVariant: Int): MediaPlayer? {
+            val mp = MediaPlayer()
+            return try {
+                mp.setAudioAttributes(musicAttrs)
+                context.assets.openFd("audio/${variants[forVariant]}.ogg")
+                    .use { mp.setDataSource(it.fileDescriptor, it.startOffset, it.length) }
+                mp.setVolume(0f, 0f)
+                mp.setOnCompletionListener { onCompleted(it) }
+                mp.setOnErrorListener { p, _, _ -> onPlayerError(p); true }
+                mp.prepare()
+                mp
+            } catch (_: Exception) {
+                // Player yg gagal prepare wajib di-release, bkn
+                // dibuang referensinya (leak, audit 1.16).
+                swallow { mp.release() }
+                null
             }
-        }.getOrNull()
+        }
+
+        private fun onPlayerError(p: MediaPlayer) {
+            // Error decoder di tengah main: buang player-nya,
+            // fadeTick bikin lg sesudah backoff. Tanpa ini loop
+            // mati permanen di Error state.
+            if (p === player) player = null
+            if (p === nextPlayer) nextPlayer = null
+            swallow { p.release() }
+            retryAtMs = android.os.SystemClock.uptimeMillis() + 5000
+        }
 
         fun ensurePlayer() {
-            if (player != null) return
-            variant = rnd.nextInt(variants.size)
-            player = newPlayer() ?: return
-            nextPlayer = newPlayer()
-            nextPlayer?.let { n ->
-                swallow { player?.setNextMediaPlayer(n) }
+            if (android.os.SystemClock.uptimeMillis() < retryAtMs) return
+            if (player == null) {
+                variant = rnd.nextInt(variants.size)
+                player = newPlayer(variant)
+                if (player == null) {
+                    // Gagal permanen (mis. codec ga ada) ga boleh
+                    // retry+bocor 4x/detik dr fadeTick.
+                    retryAtMs = android.os.SystemClock.uptimeMillis() + 30000
+                    return
+                }
+            }
+            if (nextPlayer == null) {
+                nextPlayer = newPlayer(variant)
+                nextPlayer?.let { n ->
+                    swallow { player?.setNextMediaPlayer(n) }
+                }
             }
         }
 
@@ -102,16 +131,28 @@ class AudioEngine(private val context: Context) {
             }
             player = nextPlayer
             nextPlayer = null
-            runCatching {
+            // Varian rotasi tiap sambungan biar ga monoton
+            // antar loop, bkn cm antar sesi.
+            if (variants.size > 1) {
+                var v = rnd.nextInt(variants.size)
+                if (v == variant) v = (v + 1) % variants.size
+                variant = v
+            }
+            val prepared = runCatching {
                 done.reset()
                 done.setAudioAttributes(musicAttrs)
                 context.assets.openFd("audio/${variants[variant]}.ogg")
                     .use { done.setDataSource(it.fileDescriptor, it.startOffset, it.length) }
                 done.setOnCompletionListener { onCompleted(it) }
+                done.setOnErrorListener { p, _, _ -> onPlayerError(p); true }
                 done.prepare()
-                nextPlayer = done
                 player?.setNextMediaPlayer(done)
-            }.onFailure {
+                true
+            }.getOrDefault(false)
+            if (prepared) {
+                nextPlayer = done
+            } else {
+                // Jangan assign player yg di-release jd nextPlayer.
                 swallow { done.release() }
             }
             applyVolume()
@@ -119,8 +160,8 @@ class AudioEngine(private val context: Context) {
 
         fun applyVolume() {
             val p = player ?: return
-            val v = VolumeSetting.gain(musicVolume) * categoryGain *
-                weight * duckFactor
+            val v = (VolumeSetting.gain(musicVolume) * categoryGain *
+                weight * duckFactor).coerceIn(0f, 1f)
             swallow { p.setVolume(v, v) }
             swallow { nextPlayer?.setVolume(v, v) }
             val shouldPlay = running && !focusPaused &&
@@ -162,13 +203,20 @@ class AudioEngine(private val context: Context) {
 
     private var soundPool: SoundPool? = null
     private val sfxIds = mutableMapOf<String, Int>()
+    private val sfxLoaded = mutableSetOf<Int>()
 
     private val audioManager =
         context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private var focusRequest: AudioFocusRequest? = null
     private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
         when (change) {
-            AudioManager.AUDIOFOCUS_LOSS,
+            AudioManager.AUDIOFOCUS_LOSS -> {
+                // Permanen: lepas request biar start berikutnya
+                // minta ulang bersih, bkn nunggu GAIN yg ga dtg.
+                focusPaused = true
+                loops.forEach { it.applyVolume() }
+                abandonFocus()
+            }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
                 focusPaused = true
                 loops.forEach { it.applyVolume() }
@@ -206,6 +254,13 @@ class AudioEngine(private val context: Context) {
                     loop.weight = loop.target
                 }
                 if (loop.target > 0.01f) loop.ensurePlayer()
+                // Kategori bobot nol lama (musik pas malam):
+                // release decoder-nya, bikin lg pas target naik.
+                if (loop.target <= 0.01f && loop.weight <= 0.004f &&
+                    loop.player != null
+                ) {
+                    loop.release()
+                }
                 loop.applyVolume()
             }
             handler.postDelayed(this, 250)
@@ -215,6 +270,10 @@ class AudioEngine(private val context: Context) {
     fun start() {
         if (running) return
         running = true
+        // State fokus sesi lalu ga boleh nyangkut: grant awal
+        // ga memanggil listener, jd reset di sini.
+        duckFactor = 1f
+        focusPaused = false
         requestFocus()
         ensureSoundPool()
         handler.removeCallbacks(fadeTick)
@@ -226,6 +285,8 @@ class AudioEngine(private val context: Context) {
         handler.removeCallbacks(fadeTick)
         loops.forEach { it.applyVolume() }
         abandonFocus()
+        duckFactor = 1f
+        focusPaused = false
     }
 
     fun release() {
@@ -234,6 +295,7 @@ class AudioEngine(private val context: Context) {
         swallow { soundPool?.release() }
         soundPool = null
         sfxIds.clear()
+        sfxLoaded.clear()
     }
 
     private fun requestFocus() {
@@ -245,7 +307,13 @@ class AudioEngine(private val context: Context) {
             .setWillPauseWhenDucked(false)
             .build()
         focusRequest = req
-        swallow { audioManager.requestAudioFocus(req) }
+        val result = runCatching { audioManager.requestAudioFocus(req) }
+            .getOrDefault(AudioManager.AUDIOFOCUS_REQUEST_FAILED)
+        if (result != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+            // FAILED/DELAYED (mis. lg telepon): diam dl sampe
+            // listener GAIN, jangan main nimpa.
+            focusPaused = true
+        }
     }
 
     private fun abandonFocus() {
@@ -262,10 +330,21 @@ class AudioEngine(private val context: Context) {
             .setAudioAttributes(sfxAttrs)
             .build()
         soundPool = pool
+        pool.setOnLoadCompleteListener { _, sampleId, status ->
+            if (status == 0) {
+                sfxLoaded.add(sampleId)
+            } else {
+                // Load gagal: buang id-nya biar ensure berikutnya
+                // nyoba lg, bkn bisu permanen.
+                sfxIds.entries.removeAll { it.value == sampleId }
+            }
+        }
         for (name in AudioAssets.ALL_SFX) {
+            if (sfxIds.containsKey(name)) continue
             swallow {
                 context.assets.openFd("audio/$name.ogg").use { fd ->
-                    sfxIds[name] = pool.load(fd, 1)
+                    val id = pool.load(fd, 1)
+                    if (id != 0) sfxIds[name] = id
                 }
             }
         }
@@ -276,6 +355,7 @@ class AudioEngine(private val context: Context) {
         if (!running || focusPaused || sfxVolume <= 0) return
         ensureSoundPool()
         val id = sfxIds[name] ?: return
+        if (id !in sfxLoaded) return // load async blm kelar
         val v = (VolumeSetting.gain(sfxVolume) * gainScale * duckFactor)
             .coerceIn(0f, 1f)
         if (v <= 0f) return

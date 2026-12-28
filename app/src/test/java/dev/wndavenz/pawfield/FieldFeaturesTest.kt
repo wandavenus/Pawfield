@@ -38,6 +38,11 @@ class FieldFeaturesTest {
         assertEquals(0f, TimeLock.validateHour(24f), 0.001f)
         assertEquals(23f, TimeLock.validateHour(-1f), 0.001f)
         assertEquals("18.18", TimeLock.clockLabel(18.3f))
+        // Audit 1.16: bulat menit total, bkn potong per komponen.
+        assertEquals("08.00", TimeLock.clockLabel(7.999f))
+        assertEquals("00.00", TimeLock.clockLabel(23.999f))
+        assertEquals(12f, TimeLock.validateHour(Float.POSITIVE_INFINITY), 0.001f)
+        assertEquals(12f, TimeLock.validateHour(Float.NaN), 0.001f)
         assertEquals("senja keemasan", TimeLock.phaseLabel(18.3f))
     }
 
