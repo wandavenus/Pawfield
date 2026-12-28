@@ -37,29 +37,69 @@ class AudioEngine(private val context: Context) {
     private var duckFactor = 1f
     private var focusPaused = false
 
-    /** Satu kategori loop: player + variasi + bobot skrng/target. */
+    /**
+     * Satu kategori loop: dua player dirantai setNextMediaPlayer
+     * biar sambungan ujung-awal gapless. isLooping MediaPlayer
+     * restart-nya seek ke awal dan bs ninggalin gap decode yg
+     * kerasa patah di musik; player berikutnya yg udh prepared
+     * mulai persis pas yg skrng selesai, trus yg selesai
+     * disiapin lg jd berikutnya.
+     */
     private inner class Loop(
         val variants: Array<String>,
         val categoryGain: Float
     ) {
         var player: MediaPlayer? = null
+        var nextPlayer: MediaPlayer? = null
         var variant = -1
         var weight = 0f
         var target = 0f
 
+        private fun newPlayer(): MediaPlayer? = runCatching {
+            MediaPlayer().apply {
+                setAudioAttributes(musicAttrs)
+                context.assets.openFd("audio/${variants[variant]}.ogg")
+                    .use { setDataSource(it.fileDescriptor, it.startOffset, it.length) }
+                setVolume(0f, 0f)
+                setOnCompletionListener { onCompleted(it) }
+                prepare()
+            }
+        }.getOrNull()
+
         fun ensurePlayer() {
             if (player != null) return
             variant = rnd.nextInt(variants.size)
-            player = runCatching {
-                MediaPlayer().apply {
-                    setAudioAttributes(musicAttrs)
-                    context.assets.openFd("audio/${variants[variant]}.ogg")
-                        .use { setDataSource(it.fileDescriptor, it.startOffset, it.length) }
-                    isLooping = true
-                    setVolume(0f, 0f)
-                    prepare()
-                }
-            }.getOrNull()
+            player = newPlayer() ?: return
+            nextPlayer = newPlayer()
+            nextPlayer?.let { n ->
+                runCatching { player?.setNextMediaPlayer(n) }
+            }
+        }
+
+        private fun onCompleted(done: MediaPlayer) {
+            // Player berikutnya udh mulai jalan dr setNextMediaPlayer;
+            // tukar peran, siapin yg selesai jd berikutnya lg.
+            if (done !== player) return
+            if (nextPlayer == null) {
+                // Player cadangan gagal dibuat: restart yg ini aja.
+                applyVolume()
+                return
+            }
+            player = nextPlayer
+            nextPlayer = null
+            runCatching {
+                done.reset()
+                done.setAudioAttributes(musicAttrs)
+                context.assets.openFd("audio/${variants[variant]}.ogg")
+                    .use { done.setDataSource(it.fileDescriptor, it.startOffset, it.length) }
+                done.setOnCompletionListener { onCompleted(it) }
+                done.prepare()
+                nextPlayer = done
+                player?.setNextMediaPlayer(done)
+            }.onFailure {
+                runCatching { done.release() }
+            }
+            applyVolume()
         }
 
         fun applyVolume() {
@@ -67,6 +107,7 @@ class AudioEngine(private val context: Context) {
             val v = VolumeSetting.gain(musicVolume) * categoryGain *
                 weight * duckFactor
             runCatching { p.setVolume(v, v) }
+            runCatching { nextPlayer?.setVolume(v, v) }
             val shouldPlay = running && !focusPaused &&
                 musicVolume > 0 && weight > 0.004f
             runCatching {
@@ -76,8 +117,12 @@ class AudioEngine(private val context: Context) {
         }
 
         fun release() {
+            runCatching { player?.setOnCompletionListener(null) }
+            runCatching { nextPlayer?.setOnCompletionListener(null) }
             runCatching { player?.release() }
+            runCatching { nextPlayer?.release() }
             player = null
+            nextPlayer = null
             weight = 0f
         }
     }
