@@ -1,0 +1,236 @@
+package dev.wndavenz.pawfield
+
+import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
+import android.media.MediaPlayer
+import android.media.SoundPool
+import android.os.Handler
+import android.os.Looper
+import kotlin.math.abs
+import kotlin.random.Random
+
+/**
+ * Engine audio Pawfield: bawaan Android aja, tanpa library
+ * luar. Loop panjang (musik siang, jangkrik, burung, hujan,
+ * angin) pake MediaPlayer per kategori dngn volume di-fade
+ * ngikutin waktu/cuaca ladang; sfx pendek (hewan, UI, emote)
+ * pake SoundPool biar latensi ketuk rendah + bs numpuk.
+ * ExoPlayer/FMOD/Wwise/Oboe ga perlu: ga ada streaming,
+ * ga ada DSP real-time, cm loop + one-shot dr aset lokal.
+ *
+ * Format: loop Opus dlm .ogg 48 kHz (musik 64 kbps,
+ * ambience 40 kbps VBR; decoder Opus Android 10+/API 29,
+ * Mi 9T API 30 aman), sfx Vorbis .ogg 44,1 kHz q3 (SoundPool
+ * paling aman di Vorbis, file-nya kecil-kecil). Semua aset
+ * dinormalisasi loudness sblm masuk: musik -21 LUFS,
+ * ambience -27 LUFS, sfx -17..-19 LUFS, true peak <= -1,5.
+ */
+class AudioEngine(private val context: Context) {
+    var musicVolume: Int = VolumeSetting.DEFAULT_MUSIC
+    var sfxVolume: Int = VolumeSetting.DEFAULT_SFX
+
+    private val handler = Handler(Looper.getMainLooper())
+    private val rnd = Random.Default
+    private var running = false
+    private var duckFactor = 1f
+    private var focusPaused = false
+
+    /** Satu kategori loop: player + variasi + bobot skrng/target. */
+    private inner class Loop(
+        val variants: Array<String>,
+        val categoryGain: Float
+    ) {
+        var player: MediaPlayer? = null
+        var variant = -1
+        var weight = 0f
+        var target = 0f
+
+        fun ensurePlayer() {
+            if (player != null) return
+            variant = rnd.nextInt(variants.size)
+            player = runCatching {
+                MediaPlayer().apply {
+                    setAudioAttributes(musicAttrs)
+                    context.assets.openFd("audio/${variants[variant]}.ogg")
+                        .use { setDataSource(it.fileDescriptor, it.startOffset, it.length) }
+                    isLooping = true
+                    setVolume(0f, 0f)
+                    prepare()
+                }
+            }.getOrNull()
+        }
+
+        fun applyVolume() {
+            val p = player ?: return
+            val v = VolumeSetting.gain(musicVolume) * categoryGain *
+                weight * duckFactor
+            runCatching { p.setVolume(v, v) }
+            val shouldPlay = running && !focusPaused &&
+                musicVolume > 0 && weight > 0.004f
+            runCatching {
+                if (shouldPlay && !p.isPlaying) p.start()
+                else if (!shouldPlay && p.isPlaying) p.pause()
+            }
+        }
+
+        fun release() {
+            runCatching { player?.release() }
+            player = null
+            weight = 0f
+        }
+    }
+
+    private val musicAttrs = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_GAME)
+        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+        .build()
+    private val sfxAttrs = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_GAME)
+        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+        .build()
+
+    private val musicLoop = Loop(arrayOf(AudioAssets.MUSIC_DAY), 1f)
+    private val cricketsLoop = Loop(AudioAssets.CRICKETS, 0.9f)
+    private val birdsLoop = Loop(AudioAssets.BIRDS, 0.8f)
+    private val rainLoop = Loop(AudioAssets.RAIN, 1.05f)
+    private val windLoop = Loop(AudioAssets.WIND, 0.85f)
+    private val loops = listOf(
+        musicLoop, cricketsLoop, birdsLoop, rainLoop, windLoop
+    )
+
+    private var soundPool: SoundPool? = null
+    private val sfxIds = mutableMapOf<String, Int>()
+
+    private val audioManager =
+        context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    private var focusRequest: AudioFocusRequest? = null
+    private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
+        when (change) {
+            AudioManager.AUDIOFOCUS_LOSS,
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                focusPaused = true
+                loops.forEach { it.applyVolume() }
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                duckFactor = 0.25f
+                loops.forEach { it.applyVolume() }
+            }
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                focusPaused = false
+                duckFactor = 1f
+                loops.forEach { it.applyVolume() }
+            }
+        }
+    }
+
+    /** Bobot lingkungan dr ladang, dipanggil berkala dr activity. */
+    fun setEnvironment(weights: AudioAssets.LoopWeights) {
+        musicLoop.target = weights.music
+        cricketsLoop.target = weights.crickets
+        birdsLoop.target = weights.birds
+        rainLoop.target = weights.rain
+        windLoop.target = weights.wind
+    }
+
+    private val fadeTick = object : Runnable {
+        override fun run() {
+            if (!running) return
+            for (loop in loops) {
+                // Crossfade halus +-4 dtk dr bobot skrng ke target.
+                val delta = loop.target - loop.weight
+                if (abs(delta) > 0.001f) {
+                    loop.weight += delta.coerceIn(-0.06f, 0.06f)
+                } else {
+                    loop.weight = loop.target
+                }
+                if (loop.target > 0.01f) loop.ensurePlayer()
+                loop.applyVolume()
+            }
+            handler.postDelayed(this, 250)
+        }
+    }
+
+    fun start() {
+        if (running) return
+        running = true
+        requestFocus()
+        ensureSoundPool()
+        handler.removeCallbacks(fadeTick)
+        handler.post(fadeTick)
+    }
+
+    fun stop() {
+        running = false
+        handler.removeCallbacks(fadeTick)
+        loops.forEach { it.applyVolume() }
+        abandonFocus()
+    }
+
+    fun release() {
+        stop()
+        loops.forEach { it.release() }
+        runCatching { soundPool?.release() }
+        soundPool = null
+        sfxIds.clear()
+    }
+
+    private fun requestFocus() {
+        val req = AudioFocusRequest.Builder(
+            AudioManager.AUDIOFOCUS_GAIN
+        )
+            .setAudioAttributes(musicAttrs)
+            .setOnAudioFocusChangeListener(focusListener, handler)
+            .setWillPauseWhenDucked(false)
+            .build()
+        focusRequest = req
+        runCatching { audioManager.requestAudioFocus(req) }
+    }
+
+    private fun abandonFocus() {
+        focusRequest?.let {
+            runCatching { audioManager.abandonAudioFocusRequest(it) }
+        }
+        focusRequest = null
+    }
+
+    private fun ensureSoundPool() {
+        if (soundPool != null) return
+        val pool = SoundPool.Builder()
+            .setMaxStreams(8)
+            .setAudioAttributes(sfxAttrs)
+            .build()
+        soundPool = pool
+        for (name in AudioAssets.ALL_SFX) {
+            runCatching {
+                context.assets.openFd("audio/$name.ogg").use { fd ->
+                    sfxIds[name] = pool.load(fd, 1)
+                }
+            }
+        }
+    }
+
+    /** One-shot sfx; slider 0 / fokus ilang = ga bunyi. */
+    fun playSfx(name: String, gainScale: Float = 1f) {
+        if (!running || focusPaused || sfxVolume <= 0) return
+        ensureSoundPool()
+        val id = sfxIds[name] ?: return
+        val v = (VolumeSetting.gain(sfxVolume) * gainScale * duckFactor)
+            .coerceIn(0f, 1f)
+        if (v <= 0f) return
+        runCatching { soundPool?.play(id, v, v, 1, 0, 1f) }
+    }
+
+    /** Sfx hewan pas diketuk: variasi acak + tap lembut di bawahnya. */
+    fun playPet(petId: String) {
+        val variants = AudioAssets.PET_SFX[petId] ?: return
+        playSfx(AudioAssets.UI_TAP_PET, 0.5f)
+        playSfx(variants[rnd.nextInt(variants.size)])
+    }
+
+    /** Slider berubah: loop langsung ngikutin, sfx berikutnya ngikutin. */
+    fun onVolumesChanged() {
+        loops.forEach { it.applyVolume() }
+    }
+}

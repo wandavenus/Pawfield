@@ -119,6 +119,22 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
     var onFocusInfo: ((PetInfo?) -> Unit)? = null
     private var lastFocusInfo: PetInfo? = null
 
+    /** Ketuk hewan jd trick: activity mainin sfx hewan itu. */
+    var onPetTap: ((String) -> Unit)? = null
+
+    /**
+     * Bobot audio dr waktu/cuaca ladang skrng (musik siang,
+     * jangkrik malam, burung/hujan/angin). Dipoll activity,
+     * termasuk pas ladang pause di belakang screen info
+     * (keadaan lingkungan beku, audio tetep jalan).
+     */
+    fun audioWeights(): AudioAssets.LoopWeights = AudioAssets.loopWeights(
+        darkness = envDarkness(),
+        clear = weatherW("clear"), cloudy = weatherW("cloudy"),
+        drizzle = weatherW("drizzle"), rain = weatherW("rain"),
+        windy = weatherW("windy")
+    )
+
     private fun petInfo(a: Animal): PetInfo {
         val status = when {
             a.trick != null && a.lastMove in a.def.moves.indices ->
@@ -1882,7 +1898,10 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
                     val held = elapsed - pressStartElapsed
                     when (FocusCamera.releaseAction(held)) {
                         FocusCamera.ReleaseAction.TRICK ->
-                            if (evCur == null) randomTrick(a)
+                            if (evCur == null) {
+                                randomTrick(a)
+                                onPetTap?.invoke(a.id)
+                            }
                         FocusCamera.ReleaseAction.COMMITTED -> {
                             // Lepas persis sesudah 1 detik sblm
                             // frame commit jalan: fokus tetep jadi.

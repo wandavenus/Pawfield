@@ -13,6 +13,7 @@ import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.SeekBar
 import android.widget.TextView
 
 class MainActivity : Activity() {
@@ -28,6 +29,18 @@ class MainActivity : Activity() {
     private lateinit var infoDetail: TextView
     private var focusedPet: FieldView.PetInfo? = null
     private val fpsButtons = mutableMapOf<Int, TextView>()
+    private lateinit var audio: AudioEngine
+    private val envHandler = android.os.Handler(
+        android.os.Looper.getMainLooper()
+    )
+    private val envPoll = object : Runnable {
+        override fun run() {
+            if (::audio.isInitialized) {
+                audio.setEnvironment(field.audioWeights())
+            }
+            envHandler.postDelayed(this, 1000)
+        }
+    }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
@@ -43,6 +56,20 @@ class MainActivity : Activity() {
         field.spriteFps = FpsSetting.validate(
             prefs.getInt(FpsSetting.PREF_KEY, FpsSetting.DEFAULT)
         )
+        audio = AudioEngine(this).apply {
+            musicVolume = VolumeSetting.validate(
+                prefs.getInt(
+                    VolumeSetting.PREF_KEY_MUSIC,
+                    VolumeSetting.DEFAULT_MUSIC
+                )
+            )
+            sfxVolume = VolumeSetting.validate(
+                prefs.getInt(
+                    VolumeSetting.PREF_KEY_SFX, VolumeSetting.DEFAULT_SFX
+                )
+            )
+        }
+        field.onPetTap = { petId -> audio.playPet(petId) }
         val root = FrameLayout(this)
         // Opt-out Force Dark buat seluruh pohon view (gear, panel
         // pengaturan + lisensi, dialog): inversi mode malam sistem/MIUI ngubah
@@ -122,8 +149,15 @@ class MainActivity : Activity() {
      * kebuka di ladang; screen info pet nutupin semua, panel
      * wajib ketutup pas masuk ke sana (openPetInfo).
      */
-    private fun setSettingsPanelOpen(open: Boolean) {
+    private fun setSettingsPanelOpen(open: Boolean, sound: Boolean = true) {
+        val wasOpen = settingsPanel.visibility == View.VISIBLE
         settingsPanel.visibility = if (open) View.VISIBLE else View.GONE
+        if (sound && ::audio.isInitialized && open != wasOpen) {
+            audio.playSfx(
+                if (open) AudioAssets.UI_PANEL_OPEN
+                else AudioAssets.UI_PANEL_CLOSE
+            )
+        }
         val infoOpen = ::infoRoot.isInitialized &&
             infoRoot.visibility == View.VISIBLE
         settingsScrim.visibility =
@@ -190,7 +224,16 @@ class MainActivity : Activity() {
     }
 
     private fun onFocusInfo(info: FieldView.PetInfo?) {
+        val wasFocused = focusedPet != null
         focusedPet = info
+        if (::audio.isInitialized && infoRoot.visibility != View.VISIBLE) {
+            if (info != null && !wasFocused) {
+                audio.playSfx(AudioAssets.UI_ZOOM_IN)
+                audio.playSfx(AudioAssets.UI_DIALOG_OPEN, 0.7f)
+            } else if (info == null && wasFocused) {
+                audio.playSfx(AudioAssets.UI_DIALOG_CLOSE)
+            }
+        }
         if (info != null) {
             petDialogName.text = "${info.displayName} · ${info.species} ${info.coat}"
             petDialogStatus.text = info.status
@@ -218,6 +261,7 @@ class MainActivity : Activity() {
         }
         petInfoView = PetInfoView(this)
         petInfoView.fpsProvider = { field.spriteFps }
+        petInfoView.onEmote = { audio.playSfx(AudioAssets.EMOTE) }
         root.addView(petInfoView, FrameLayout.LayoutParams(-1, -1))
 
         val back = TextView(this).apply {
@@ -284,7 +328,8 @@ class MainActivity : Activity() {
         // Panel pengaturan jg ketutup: dialog bs dipencet pas
         // panel lg kebuka (dialog di atas scrim), dan panel
         // ga boleh nongol lg pas balik dr screen info.
-        setSettingsPanelOpen(false)
+        setSettingsPanelOpen(false, sound = false)
+        audio.playSfx(AudioAssets.UI_CONFIRM)
         infoRoot.visibility = View.VISIBLE
         infoRoot.alpha = 0f
         infoRoot.animate().alpha(1f).setDuration(220).start()
@@ -295,6 +340,7 @@ class MainActivity : Activity() {
 
     private fun closePetInfo() {
         if (infoRoot.visibility != View.VISIBLE) return
+        audio.playSfx(AudioAssets.UI_DIALOG_CLOSE)
         petInfoView.stop()
         infoRoot.animate().cancel()
         infoRoot.visibility = View.GONE
@@ -362,6 +408,7 @@ class MainActivity : Activity() {
                 typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
                 setPadding(dp(18), dp(8), dp(18), dp(8))
                 setOnClickListener {
+                    audio.playSfx(AudioAssets.UI_CLICK)
                     // Langsung berlaku, kesimpen buat dibuka ulang.
                     field.spriteFps = fps
                     prefs.edit().putInt(FpsSetting.PREF_KEY, fps).apply()
@@ -374,6 +421,31 @@ class MainActivity : Activity() {
             row.addView(button, lp)
         }
         panel.addView(row)
+        // 2 slider volume (permintaan pemilik 2026-12-28):
+        // musik (musik siang + ambience jangkrik/cuaca) sama
+        // sfx (hewan/UI/emote). 0 = bisu kategori itu, nilai
+        // kesimpen, langsung berlaku pas digeser.
+        panel.addView(volumeSliderRow(
+            label = "Volume musik",
+            initial = audio.musicVolume,
+            onChange = { value ->
+                audio.musicVolume = value
+                prefs.edit()
+                    .putInt(VolumeSetting.PREF_KEY_MUSIC, value).apply()
+                audio.onVolumesChanged()
+            }
+        ))
+        panel.addView(volumeSliderRow(
+            label = "Volume sfx",
+            initial = audio.sfxVolume,
+            onChange = { value ->
+                audio.sfxVolume = value
+                prefs.edit()
+                    .putInt(VolumeSetting.PREF_KEY_SFX, value).apply()
+                audio.onVolumesChanged()
+            },
+            onRelease = { audio.playSfx(AudioAssets.UI_CLICK) }
+        ))
         // Lisensi/kredit GPL: atribusi Pitterpat pindah dr pill
         // pojok ladang ke sini (permintaan pemilik 2026-12-28).
         // Ketuk entri ini buat teks lisensi penuh, sama kek
@@ -386,7 +458,8 @@ class MainActivity : Activity() {
         })
         panel.addView(TextView(this).apply {
             text = "Hewan dirender mesin asli Pitterpat oleh " +
-                "RephlexZero · GNU GPL v3\nKetuk buat liat lisensi penuh ›"
+                "RephlexZero · GNU GPL v3\nMusik + sfx CC0, " +
+                "kredit di lisensi penuh\nKetuk buat liat lisensi penuh ›"
             textSize = 12.5f
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
             setTextColor(Color.rgb(62, 92, 70))
@@ -398,6 +471,68 @@ class MainActivity : Activity() {
         })
         refreshFpsButtons()
         return panel
+    }
+
+    /**
+     * Baris slider pastel: label + persen di atas, SeekBar
+     * hijau pastel di bawahnya, lebar ngikutin panel.
+     */
+    private fun volumeSliderRow(
+        label: String,
+        initial: Int,
+        onChange: (Int) -> Unit,
+        onRelease: (() -> Unit)? = null
+    ): LinearLayout {
+        val column = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        header.addView(TextView(this).apply {
+            text = label
+            textSize = 12.5f
+            setTextColor(Color.rgb(96, 122, 102))
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        val percent = TextView(this).apply {
+            text = "$initial%"
+            textSize = 12.5f
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            setTextColor(Color.rgb(62, 92, 70))
+        }
+        header.addView(percent)
+        header.setPadding(0, dp(14), 0, 0)
+        column.addView(header)
+        val green = Color.rgb(125, 190, 140)
+        val track = Color.argb(160, 226, 240, 222)
+        column.addView(SeekBar(this).apply {
+            max = VolumeSetting.MAX
+            progress = VolumeSetting.validate(initial)
+            progressTintList = android.content.res.ColorStateList
+                .valueOf(green)
+            progressBackgroundTintList = android.content.res
+                .ColorStateList.valueOf(track)
+            thumbTintList = android.content.res.ColorStateList
+                .valueOf(green)
+            contentDescription = label
+            setPadding(dp(4), dp(6), dp(4), dp(2))
+            setOnSeekBarChangeListener(
+                object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(
+                        bar: SeekBar?, value: Int, fromUser: Boolean
+                    ) {
+                        percent.text = "$value%"
+                        if (fromUser) onChange(value)
+                    }
+
+                    override fun onStartTrackingTouch(bar: SeekBar?) {}
+                    override fun onStopTrackingTouch(bar: SeekBar?) {
+                        onRelease?.invoke()
+                    }
+                }
+            )
+        }, LinearLayout.LayoutParams(dp(250), -2))
+        return column
     }
 
     private fun refreshFpsButtons() {
@@ -430,18 +565,35 @@ class MainActivity : Activity() {
         super.onResume()
         if (infoRoot.visibility == View.VISIBLE) petInfoView.start()
         else field.resume()
+        // Audio jalan selama app di depan (termasuk screen
+        // info), pause total pas background.
+        audio.setEnvironment(field.audioWeights())
+        audio.start()
+        envHandler.removeCallbacks(envPoll)
+        envHandler.post(envPoll)
     }
 
     override fun onPause() {
         petInfoView.stop()
         field.pause()
+        envHandler.removeCallbacks(envPoll)
+        audio.stop()
         super.onPause()
     }
 
+    override fun onDestroy() {
+        audio.release()
+        super.onDestroy()
+    }
+
     private fun showLicense() {
-        val text = runCatching {
+        val license = runCatching {
             assets.open("pitterpat-LICENSE.txt").bufferedReader().readText()
         }.getOrDefault("Lisensi tidak ditemukan.")
+        val audioCredits = runCatching {
+            assets.open("audio-LICENSES.txt").bufferedReader().readText()
+        }.getOrDefault("")
+        val text = license + "\n\n" + audioCredits
         AlertDialog.Builder(this)
             .setTitle("Pitterpat · GNU GPL v3")
             .setMessage(text)

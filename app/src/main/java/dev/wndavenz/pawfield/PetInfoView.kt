@@ -46,6 +46,9 @@ class PetInfoView(context: Context) : View(context), Choreographer.FrameCallback
     /** Penyedia FPS aktif dr setting; MainActivity yg nyambungin. */
     var fpsProvider: () -> Int = { FpsSetting.DEFAULT }
 
+    /** Ketuk jd emote: activity mainin jingle marimba. */
+    var onEmote: (() -> Unit)? = null
+
     private var info: FieldView.PetInfo? = null
 
     // Yaw model: -PI/2 = ngadep kamera (konvensi mesin sama kek
@@ -230,6 +233,7 @@ class PetInfoView(context: Context) : View(context), Choreographer.FrameCallback
                     val dy = event.y / density - downY
                     if (PetGesture.isTap(dx, dy, event.eventTime - downAtMs)) {
                         yawVelocity = 0f
+                        if (trickMode == 0) onEmote?.invoke()
                         randomTrick()
                         renderAccum = 1f
                     } else if (abs(yawVelocity) > 6f) {
