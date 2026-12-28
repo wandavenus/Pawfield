@@ -227,16 +227,7 @@ class MainActivity : Activity() {
         // tinggi layar). Panel nutup: balik muncul klo masi
         // fokus di ladang.
         updateFloatingButtons()
-        if (::petDialog.isInitialized) {
-            if (PetDialogVisibility.shouldShow(
-                    focusedPet != null, infoOpen, open
-                )
-            ) {
-                showPetDialog()
-            } else {
-                hidePetDialog()
-            }
-        }
+        updatePetDialogVisibility()
     }
 
     /**
@@ -308,6 +299,28 @@ class MainActivity : Activity() {
         petDialog.translationY = 0f
     }
 
+    /**
+     * Satu pintu visibilitas dialog melayang: tampil cm klo
+     * fokus && panel pengaturan nutup && screen info nutup.
+     * Semua jalur (fokus berubah, panel buka/tutup, masuk/
+     * keluar screen info) lewat sini biar state-nya ga drift.
+     * Bug 1.15: openPetInfo nyembunyiin dialog trus
+     * setSettingsPanelOpen(false) ngitung infoOpen sblm
+     * infoRoot visible, dialog dihidupin lg nimpa panel nama
+     * screen info.
+     */
+    private fun updatePetDialogVisibility() {
+        if (!::petDialog.isInitialized) return
+        val show = PetDialogVisibility.shouldShow(
+            hasFocus = focusedPet != null,
+            infoScreenOpen = ::infoRoot.isInitialized &&
+                infoRoot.visibility == View.VISIBLE,
+            settingsPanelOpen = ::settingsPanel.isInitialized &&
+                settingsPanel.visibility == View.VISIBLE
+        )
+        if (show) showPetDialog() else hidePetDialog()
+    }
+
     private fun showPetDialog() {
         if (petDialog.visibility == View.VISIBLE) return
         petDialog.visibility = View.VISIBLE
@@ -331,21 +344,9 @@ class MainActivity : Activity() {
             petDialogName.text = "${info.displayName} · ${info.species} ${info.coat}"
             petDialogStatus.text = info.status
         }
-        // Dialog cm di ladang: pas screen info pet kebuka dia
-        // wajib sembunyi (elevation-nya di atas infoRoot, jd
-        // tanpa ini dia ngambang di atas screen info). Balik
-        // muncul pas closePetInfo klo masi mode fokus.
-        if (PetDialogVisibility.shouldShow(
-                info != null,
-                infoRoot.visibility == View.VISIBLE,
-                ::settingsPanel.isInitialized &&
-                    settingsPanel.visibility == View.VISIBLE
-            )
-        ) {
-            showPetDialog()
-        } else {
-            hidePetDialog()
-        }
+        // Dialog cm di ladang bersih: sembunyi pas screen
+        // info / panel pengaturan kebuka.
+        updatePetDialogVisibility()
     }
 
     private fun buildInfoRoot(): FrameLayout {
@@ -420,14 +421,17 @@ class MainActivity : Activity() {
         infoName.text = pet.displayName
         infoDetail.text = "${pet.species} · coat ${pet.coat} · ${pet.status}"
         petInfoView.show(pet)
-        // Dialog ladang sembunyi selama screen info kebuka.
-        hidePetDialog()
-        // Panel pengaturan jg ketutup: dialog bs dipencet pas
-        // panel lg kebuka (dialog di atas scrim), dan panel
-        // ga boleh nongol lg pas balik dr screen info.
-        setSettingsPanelOpen(false, sound = false)
-        audio.playSfx(AudioAssets.UI_CONFIRM)
+        // infoRoot visible DL: nutup panel di bawah ngitung
+        // visibilitas dialog dr state ini, klo urutannya
+        // kebalik dialog melayang dihidupin lg nimpa panel
+        // nama screen info (bug 1.15).
         infoRoot.visibility = View.VISIBLE
+        // Panel pengaturan ketutup + dialog ladang sembunyi
+        // selama screen info kebuka; panel ga boleh nongol
+        // lg pas balik dr screen info.
+        setSettingsPanelOpen(false, sound = false)
+        updatePetDialogVisibility()
+        audio.playSfx(AudioAssets.UI_CONFIRM)
         updateFloatingButtons()
         infoRoot.alpha = 0f
         infoRoot.animate().alpha(1f).setDuration(220).start()
@@ -448,9 +452,7 @@ class MainActivity : Activity() {
         // Balik ke ladang: dialog muncul lg klo masi mode fokus
         // zoom. Status live nyusul lewat onFocusInfo frame
         // berikutnya klo berubah.
-        if (PetDialogVisibility.shouldShow(focusedPet != null, false)) {
-            showPetDialog()
-        }
+        updatePetDialogVisibility()
     }
 
     /**

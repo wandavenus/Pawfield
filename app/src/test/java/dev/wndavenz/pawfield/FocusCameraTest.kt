@@ -185,6 +185,28 @@ class PetDialogVisibilityTest {
     }
 
     @Test
+    fun dialogSembunyiPasPanelPengaturanKebuka() {
+        assertFalse(PetDialogVisibility.shouldShow(true, false, true))
+        assertFalse(PetDialogVisibility.shouldShow(true, true, true))
+    }
+
+    @Test
+    fun dialogCmTampilFokusPanelNutupInfoNutup() {
+        // Pin state penuh: satu-satunya kombinasi tampil
+        // fokus + panel nutup + info nutup.
+        for (focus in listOf(false, true)) {
+            for (info in listOf(false, true)) {
+                for (panel in listOf(false, true)) {
+                    assertEquals(
+                        focus && !info && !panel,
+                        PetDialogVisibility.shouldShow(focus, info, panel)
+                    )
+                }
+            }
+        }
+    }
+
+    @Test
     fun dialogSembunyiTanpaFokus() {
         assertFalse(PetDialogVisibility.shouldShow(false, false))
         assertFalse(PetDialogVisibility.shouldShow(false, true))

@@ -2,6 +2,12 @@ plugins {
     id("com.android.application")
 }
 
+// Debug keystore tetap (Actions secrets) biar APK bs ditimpa install
+// tanpa uninstall. Keystore + password ga pernah masuk repo; lokal
+// tanpa env ini jatuh ke debug signing bawaan. Ini debug key buat
+// app hobi, bkn release key.
+val pawfieldKeystorePath = providers.environmentVariable("PAWFIELD_KEYSTORE_PATH").orNull
+
 android {
     namespace = "dev.wndavenz.pawfield"
     compileSdk = 36
@@ -11,11 +17,23 @@ android {
         applicationId = "dev.wndavenz.pawfield"
         minSdk = 26
         targetSdk = 36
-        versionCode = 18
-        versionName = "1.15"
+        versionCode = 19
+        versionName = "1.16"
 
         ndk {
             abiFilters += "arm64-v8a"
+        }
+    }
+
+    signingConfigs {
+        if (pawfieldKeystorePath != null) {
+            create("pawfieldDebug") {
+                storeFile = file(pawfieldKeystorePath)
+                storePassword =
+                    providers.environmentVariable("PAWFIELD_KEYSTORE_PASSWORD").orNull
+                keyAlias = providers.environmentVariable("PAWFIELD_KEY_ALIAS").orNull
+                keyPassword = storePassword
+            }
         }
     }
 
@@ -25,7 +43,9 @@ android {
             // APK sekecil mungkin, keep rules JNI di proguard-rules.pro.
             isMinifyEnabled = true
             isShrinkResources = true
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName(
+                if (pawfieldKeystorePath != null) "pawfieldDebug" else "debug"
+            )
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

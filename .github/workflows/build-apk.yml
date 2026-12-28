@@ -86,7 +86,24 @@ jobs:
       - name: Unit tests
         run: ./gradlew :app:testDebugUnitTest --configuration-cache --stacktrace
 
-      - name: Build release APK (R8 minified, debug signing for testing)
+      # Fixed debug keystore from Actions secrets so new APKs install
+      # over old ones without uninstall. Never committed to the repo.
+      - name: Decode fixed debug keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.PAWFIELD_DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "::error::PAWFIELD_DEBUG_KEYSTORE_BASE64 secret is empty"
+            exit 1
+          fi
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/pawfield-debug.keystore"
+          chmod 600 "$RUNNER_TEMP/pawfield-debug.keystore"
+
+      - name: Build release APK (R8 minified, fixed debug keystore)
+        env:
+          PAWFIELD_KEYSTORE_PATH: ${{ runner.temp }}/pawfield-debug.keystore
+          PAWFIELD_KEYSTORE_PASSWORD: ${{ secrets.PAWFIELD_DEBUG_KEYSTORE_PASSWORD }}
+          PAWFIELD_KEY_ALIAS: ${{ secrets.PAWFIELD_DEBUG_KEY_ALIAS }}
         run: ./gradlew :app:assembleRelease --configuration-cache --stacktrace
 
       - name: Show APK size
