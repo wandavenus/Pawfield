@@ -177,3 +177,15 @@ object PetDialogVisibility {
     fun shouldShow(hasFocus: Boolean, infoScreenOpen: Boolean): Boolean =
         hasFocus && !infoScreenOpen
 }
+
+/**
+ * Scrim penutup panel pengaturan: tampil cm pas panel kebuka
+ * di ladang. Pencet scrim (di mana aja di luar panel) nutup
+ * panel; sentuhannya ga diterusin ke ladang. Pas screen info
+ * pet kebuka panel wajib ketutup, scrim ikut sembunyi.
+ * Murni biar bs di-unit-test.
+ */
+object SettingsPanelVisibility {
+    fun shouldShowScrim(panelOpen: Boolean, infoScreenOpen: Boolean): Boolean =
+        panelOpen && !infoScreenOpen
+}

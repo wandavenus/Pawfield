@@ -18,6 +18,7 @@ import android.widget.TextView
 class MainActivity : Activity() {
     private lateinit var field: FieldView
     private lateinit var settingsPanel: LinearLayout
+    private lateinit var settingsScrim: View
     private lateinit var petDialog: LinearLayout
     private lateinit var petDialogName: TextView
     private lateinit var petDialogStatus: TextView
@@ -52,6 +53,19 @@ class MainActivity : Activity() {
         }
         root.addView(field, FrameLayout.LayoutParams(-1, -1))
 
+        // Scrim transparan full-layar di bawah panel pengaturan:
+        // pencet di mana aja di luar panel -> panel nutup
+        // (permintaan pemilik 2026-12-28). Sentuhannya dimakan
+        // scrim, jd tap penutup itu ga sekalian jd trick /
+        // keluar zoom / teken lama hewan di ladang. Gear +
+        // dialog info pet ada di atas scrim, tetep bs dipencet.
+        settingsScrim = View(this).apply {
+            visibility = View.GONE
+            contentDescription = "Tutup pengaturan"
+            setOnClickListener { setSettingsPanelOpen(false) }
+        }
+        root.addView(settingsScrim, FrameLayout.LayoutParams(-1, -1))
+
         // Menu pengaturan: gear kecil pojok kanan atas, panel pastel
         // buat milih FPS sprite 30/45/60 + lisensi/kredit GPL.
         // Ladang bersih tanpa pill kredit (permintaan pemilik
@@ -69,9 +83,9 @@ class MainActivity : Activity() {
             background = pill(Color.argb(110, 255, 251, 244))
             contentDescription = "Pengaturan"
             setOnClickListener {
-                settingsPanel.visibility =
-                    if (settingsPanel.visibility == View.VISIBLE) View.GONE
-                    else View.VISIBLE
+                setSettingsPanelOpen(
+                    settingsPanel.visibility != View.VISIBLE
+                )
             }
         }
         val gearLp = FrameLayout.LayoutParams(dp(38), dp(38), Gravity.TOP or Gravity.END)
@@ -100,6 +114,24 @@ class MainActivity : Activity() {
 
         setContentView(root)
         hideSystemBars()
+    }
+
+    /**
+     * Buka/tutup panel pengaturan + scrim penutupnya sekaligus,
+     * biar state-nya ga pernah pisah. Scrim cm tampil pas panel
+     * kebuka di ladang; screen info pet nutupin semua, panel
+     * wajib ketutup pas masuk ke sana (openPetInfo).
+     */
+    private fun setSettingsPanelOpen(open: Boolean) {
+        settingsPanel.visibility = if (open) View.VISIBLE else View.GONE
+        val infoOpen = ::infoRoot.isInitialized &&
+            infoRoot.visibility == View.VISIBLE
+        settingsScrim.visibility =
+            if (SettingsPanelVisibility.shouldShowScrim(open, infoOpen)) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
     }
 
     private fun buildPetDialog(): LinearLayout {
@@ -249,6 +281,10 @@ class MainActivity : Activity() {
         petInfoView.show(pet)
         // Dialog ladang sembunyi selama screen info kebuka.
         hidePetDialog()
+        // Panel pengaturan jg ketutup: dialog bs dipencet pas
+        // panel lg kebuka (dialog di atas scrim), dan panel
+        // ga boleh nongol lg pas balik dr screen info.
+        setSettingsPanelOpen(false)
         infoRoot.visibility = View.VISIBLE
         infoRoot.alpha = 0f
         infoRoot.animate().alpha(1f).setDuration(220).start()
@@ -276,6 +312,10 @@ class MainActivity : Activity() {
     override fun onBackPressed() {
         when {
             infoRoot.visibility == View.VISIBLE -> closePetInfo()
+            // Back pas panel pengaturan kebuka: nutup panel dl,
+            // bkn keluar zoom / keluar app.
+            settingsPanel.visibility == View.VISIBLE ->
+                setSettingsPanelOpen(false)
             field.hasPetFocus -> field.clearPetFocus()
             else -> super.onBackPressed()
         }
@@ -287,6 +327,11 @@ class MainActivity : Activity() {
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
+            // Sentuhan di dlm panel (termasuk area kosongnya)
+            // dimakan panel, ga jatuh ke scrim di bawahnya,
+            // jd ga ikut nutup. Tombol FPS + entri lisensi
+            // tetep jalan normal.
+            isClickable = true
             background = pill(Color.argb(235, 255, 251, 244), dp(18).toFloat())
             setPadding(dp(16), dp(12), dp(16), dp(14))
             // Panel + entri lisensi ikut opt-out Force Dark.

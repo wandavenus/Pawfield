@@ -190,3 +190,27 @@ class PetDialogVisibilityTest {
         assertFalse(PetDialogVisibility.shouldShow(false, true))
     }
 }
+
+class SettingsPanelVisibilityTest {
+
+    @Test
+    fun scrimTampilPasPanelKebukaDiLadang() {
+        // Pencet di mana aja di luar panel kena scrim -> nutup.
+        assertTrue(SettingsPanelVisibility.shouldShowScrim(true, false))
+    }
+
+    @Test
+    fun scrimSembunyiPasPanelKetutup() {
+        // Panel ketutup: ladang terima sentuhan normal lg
+        // (ketuk trick, teken lama zoom, keluar zoom).
+        assertFalse(SettingsPanelVisibility.shouldShowScrim(false, false))
+    }
+
+    @Test
+    fun scrimSembunyiPasScreenInfoKebuka() {
+        // Masuk screen info pet nutup panel; scrim ga boleh
+        // nongol di atas screen info atw pas balik ke ladang.
+        assertFalse(SettingsPanelVisibility.shouldShowScrim(true, true))
+        assertFalse(SettingsPanelVisibility.shouldShowScrim(false, true))
+    }
+}
