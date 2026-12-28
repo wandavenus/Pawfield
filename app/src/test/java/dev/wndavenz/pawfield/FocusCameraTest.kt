@@ -93,21 +93,27 @@ class HoldToFocusTest {
     @Test
     fun zoomTahanNaikPelanSebagianJalan() {
         assertEquals(1f, FocusCamera.holdZoom(2.1f, 0f), 0.001f)
-        val mid = FocusCamera.holdZoom(2.1f, 1f)
-        assertTrue(mid > 1f && mid < 1.45f)
-        // Di 2 detik fase tahan cm 38% perjalanan, sisanya
+        val mid = FocusCamera.holdZoom(2.1f, 0.5f)
+        assertTrue(mid > 1f && mid < 1.3f)
+        // Di 1 detik fase tahan cm sebagian perjalanan, sisanya
         // zoom cepet sesudah commit.
         assertEquals(
             1f + 1.1f * FocusCamera.HOLD_ZOOM_FRACTION,
+            FocusCamera.holdZoom(2.1f, 1f), 0.001f
+        )
+        // Tahan lbh lama dr 1 detik ga nambah zoom fase tahan.
+        assertEquals(
+            FocusCamera.holdZoom(2.1f, 1f),
             FocusCamera.holdZoom(2.1f, 2f), 0.001f
         )
     }
 
     @Test
-    fun commitPasDuaDetik() {
-        assertFalse(FocusCamera.holdCommitted(1.99f))
+    fun commitPasSatuDetik() {
+        assertEquals(1f, FocusCamera.HOLD_SECONDS, 0.001f)
+        assertFalse(FocusCamera.holdCommitted(0.99f))
+        assertTrue(FocusCamera.holdCommitted(1f))
         assertTrue(FocusCamera.holdCommitted(2f))
-        assertTrue(FocusCamera.holdCommitted(3f))
     }
 
     @Test
@@ -117,12 +123,20 @@ class HoldToFocusTest {
             FocusCamera.releaseAction(0.15f)
         )
         assertEquals(
+            FocusCamera.ReleaseAction.TRICK,
+            FocusCamera.releaseAction(FocusCamera.TAP_SECONDS)
+        )
+        assertEquals(
             FocusCamera.ReleaseAction.CANCEL,
-            FocusCamera.releaseAction(1.2f)
+            FocusCamera.releaseAction(0.7f)
         )
         assertEquals(
             FocusCamera.ReleaseAction.COMMITTED,
-            FocusCamera.releaseAction(2.1f)
+            FocusCamera.releaseAction(1f)
+        )
+        assertEquals(
+            FocusCamera.ReleaseAction.COMMITTED,
+            FocusCamera.releaseAction(1.1f)
         )
     }
 }
@@ -154,5 +168,25 @@ class PetGestureTest {
         var v = 4f
         repeat(600) { v = PetGesture.decayYawVelocity(v, 1f / 60f) }
         assertEquals(0f, v, 0.001f)
+    }
+}
+
+class PetDialogVisibilityTest {
+
+    @Test
+    fun dialogTampilPasFokusDiLadang() {
+        assertTrue(PetDialogVisibility.shouldShow(true, false))
+    }
+
+    @Test
+    fun dialogSembunyiPasScreenInfoKebuka() {
+        // Bug 1.6: dialog ngambang di atas screen info pet.
+        assertFalse(PetDialogVisibility.shouldShow(true, true))
+    }
+
+    @Test
+    fun dialogSembunyiTanpaFokus() {
+        assertFalse(PetDialogVisibility.shouldShow(false, false))
+        assertFalse(PetDialogVisibility.shouldShow(false, true))
     }
 }

@@ -154,20 +154,38 @@ class MainActivity : Activity() {
         return dialog
     }
 
+    private fun hidePetDialog() {
+        petDialog.animate().cancel()
+        petDialog.visibility = View.GONE
+        petDialog.alpha = 1f
+        petDialog.translationY = 0f
+    }
+
+    private fun showPetDialog() {
+        if (petDialog.visibility == View.VISIBLE) return
+        petDialog.visibility = View.VISIBLE
+        petDialog.alpha = 0f
+        petDialog.translationY = dp(18).toFloat()
+        petDialog.animate().alpha(1f).translationY(0f).setDuration(240).start()
+    }
+
     private fun onFocusInfo(info: FieldView.PetInfo?) {
         focusedPet = info
-        if (info == null) {
-            petDialog.animate().cancel()
-            petDialog.visibility = View.GONE
-            return
+        if (info != null) {
+            petDialogName.text = "${info.displayName} · ${info.species} ${info.coat}"
+            petDialogStatus.text = info.status
         }
-        petDialogName.text = "${info.displayName} · ${info.species} ${info.coat}"
-        petDialogStatus.text = info.status
-        if (petDialog.visibility != View.VISIBLE) {
-            petDialog.visibility = View.VISIBLE
-            petDialog.alpha = 0f
-            petDialog.translationY = dp(18).toFloat()
-            petDialog.animate().alpha(1f).translationY(0f).setDuration(240).start()
+        // Dialog cm di ladang: pas screen info pet kebuka dia
+        // wajib sembunyi (elevation-nya di atas infoRoot, jd
+        // tanpa ini dia ngambang di atas screen info). Balik
+        // muncul pas closePetInfo klo masi mode fokus.
+        if (PetDialogVisibility.shouldShow(
+                info != null, infoRoot.visibility == View.VISIBLE
+            )
+        ) {
+            showPetDialog()
+        } else {
+            hidePetDialog()
         }
     }
 
@@ -237,9 +255,12 @@ class MainActivity : Activity() {
 
     private fun openPetInfo() {
         val pet = focusedPet ?: return
+        if (infoRoot.visibility == View.VISIBLE) return
         infoName.text = pet.displayName
         infoDetail.text = "${pet.species} · coat ${pet.coat} · ${pet.status}"
         petInfoView.show(pet)
+        // Dialog ladang sembunyi selama screen info kebuka.
+        hidePetDialog()
         infoRoot.visibility = View.VISIBLE
         infoRoot.alpha = 0f
         infoRoot.animate().alpha(1f).setDuration(220).start()
@@ -251,8 +272,16 @@ class MainActivity : Activity() {
     private fun closePetInfo() {
         if (infoRoot.visibility != View.VISIBLE) return
         petInfoView.stop()
+        infoRoot.animate().cancel()
         infoRoot.visibility = View.GONE
+        infoRoot.alpha = 1f
         field.resume()
+        // Balik ke ladang: dialog muncul lg klo masi mode fokus
+        // zoom. Status live nyusul lewat onFocusInfo frame
+        // berikutnya klo berubah.
+        if (PetDialogVisibility.shouldShow(focusedPet != null, false)) {
+            showPetDialog()
+        }
     }
 
     @Deprecated("Deprecated in Java")

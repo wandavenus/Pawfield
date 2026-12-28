@@ -102,7 +102,7 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
     private var camCy = 0f
 
     // Teken lama menuju fokus: hewan yg lg diteken + kapan
-    // mulai (detik elapsed). Lepas sblm 2 detik = batal.
+    // mulai (detik elapsed). Lepas sblm 1 detik = batal.
     private var pressAnimal: Animal? = null
     private var pressStartElapsed = 0f
     private var pressDownX = 0f
@@ -161,7 +161,7 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
     private fun updateCamera(dt: Float) {
         if (W <= 0f) return
         if (camCx == 0f && camCy == 0f) { camCx = W / 2f; camCy = H / 2f }
-        // Teken lama nyampe 2 detik: fokus commit, zoom lanjut
+        // Teken lama nyampe 1 detik: fokus commit, zoom lanjut
         // cepet tp halus dr posisi fase tahan.
         val press = pressAnimal
         if (press != null && focused == null &&
@@ -1804,9 +1804,9 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
 
     // ---------- sentuh: ketuk trick, teken lama fokus ----------
     // Spek pemilik 2026-12-28: ketuk singkat hewan = trick
-    // langsung kek sblmnya. Teken lama ±2 detik = kamera
+    // langsung kek sblmnya. Teken lama 1 detik = kamera
     // zoom-in fokus ngikutin dia (selama ditahan zoom pelan
-    // sbg tanda ngisi; lepas sblm 2 detik batal balik normal).
+    // sbg tanda ngisi; lepas sblm 1 detik batal balik normal).
     // Pas fokus, pencet layar di mana aja = keluar zoom.
     // Tanpa toast.
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -1863,7 +1863,7 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
                         FocusCamera.ReleaseAction.TRICK ->
                             if (evCur == null) randomTrick(a)
                         FocusCamera.ReleaseAction.COMMITTED -> {
-                            // Lepas persis sesudah 2 detik sblm
+                            // Lepas persis sesudah 1 detik sblm
                             // frame commit jalan: fokus tetep jadi.
                             focused = a
                             publishFocusInfo()

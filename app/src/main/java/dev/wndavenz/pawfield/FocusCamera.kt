@@ -76,20 +76,26 @@ object FocusCamera {
     }
 
     // ---------- teken lama buat masuk fokus ----------
-    // Spek pemilik 2026-12-28: teken hewan ±2 detik -> zoom
-    // fokus. Selama ditahan kamera zoom pelan sbg tanda ngisi,
-    // pas 2 detik zoom cepet tp halus sampe fokus penuh.
-    // Lepas sblm 2 detik = batal balik normal. Ketuk singkat
-    // tetep trick langsung kek sblmnya.
+    // Spek pemilik 2026-12-28: teken hewan 1 detik -> zoom
+    // fokus (awalnya 2 detik, dipendekin atas koreksi pemilik).
+    // Selama ditahan kamera zoom pelan sbg tanda ngisi, pas
+    // 1 detik zoom cepet tp halus sampe fokus penuh. Lepas
+    // sblm 1 detik = batal balik normal. Ketuk singkat tetep
+    // trick langsung kek sblmnya.
 
     /** Lama teken sampe fokus commit, detik. */
-    const val HOLD_SECONDS = 2f
+    const val HOLD_SECONDS = 1f
 
     /** Lepas lbh cepet dr ini = ketuk biasa (trick). */
     const val TAP_SECONDS = 0.4f
 
-    /** Fraksi perjalanan zoom yg ditempuh selama fase tahan. */
-    const val HOLD_ZOOM_FRACTION = 0.38f
+    /**
+     * Fraksi perjalanan zoom yg ditempuh selama fase tahan.
+     * Sedikit lbh kecil dr era 2 detik (0,38) krna fase tahannya
+     * skrng cm 1 detik: zoom ngisinya tetep kerasa, tp
+     * kecepatannya ga nyentak pas commit.
+     */
+    const val HOLD_ZOOM_FRACTION = 0.34f
 
     /** Progres tahan 0..1 dr lama teken. */
     fun holdProgress(heldSeconds: Float): Float =
@@ -158,4 +164,16 @@ object PetGesture {
         val v = velocity * exp(-3.2f * dt)
         return if (kotlin.math.abs(v) < 0.02f) 0f else v
     }
+}
+
+/**
+ * Visibilitas dialog ngambang info pet di ladang: cm tampil
+ * pas ada hewan terfokus DAN screen info pet lg ga kebuka.
+ * Bug 1.6: dialog ga ilang pas masuk screen info (elevation
+ * dialog di atas infoRoot), jd state-nya dipin di sini +
+ * di-unit-test.
+ */
+object PetDialogVisibility {
+    fun shouldShow(hasFocus: Boolean, infoScreenOpen: Boolean): Boolean =
+        hasFocus && !infoScreenOpen
 }
