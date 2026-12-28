@@ -11,7 +11,7 @@ android {
         applicationId = "dev.wndavenz.pawfield"
         minSdk = 26
         targetSdk = 36
-        versionCode = 8
+        versionCode = 9
         versionName = "1.7"
 
         ndk {

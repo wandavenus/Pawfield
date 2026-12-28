@@ -9,6 +9,8 @@ import android.graphics.Paint
 import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
+import android.os.Handler
+import android.os.HandlerThread
 import android.view.Choreographer
 import android.view.MotionEvent
 import android.view.View
@@ -56,9 +58,23 @@ class PetInfoView(context: Context) : View(context), Choreographer.FrameCallback
     private var trickChain = 0
     private var lastMove = -1
 
-    private var sprite: Bitmap? = null
+    // Sprite dirender di thread latar (benchmark 2026-12-28:
+    // render mesin sprite gede di UI thread bikin screen info
+    // median frame 65ms, 100% janky, Slow UI thread semua --
+    // akar yg sama kek ladang 1.5). Snapshot pose di UI thread,
+    // raster di latar, bitmap yg tampil dipublish volatile dr
+    // slot triple-buffer biar HWUI ga baca yg lg dimutasi.
+    @Volatile private var sprite: Bitmap? = null
+    private val spriteSlots = arrayOfNulls<Bitmap>(3)
+    private var spriteSlot = 0
     private val buffer: ByteBuffer =
         ByteBuffer.allocateDirect(900 * 900 * 4).order(ByteOrder.nativeOrder())
+    private var renderThread: HandlerThread? = null
+    private var renderHandler: Handler? = null
+    @Volatile private var renderBusy = false
+    @Volatile private var renderGeneration = 0
+    private var pendingDt = 0f
+    private var bgBitmap: Bitmap? = null
 
     private var running = false
     private var lastNanos = 0L
@@ -77,6 +93,11 @@ class PetInfoView(context: Context) : View(context), Choreographer.FrameCallback
     /** Tunjukin hewan ini; yaw balik ngadep kamera, trick bersih. */
     fun show(pet: FieldView.PetInfo) {
         info = pet
+        // Sprite hewan sebelumnya jangan sempet tampil; render
+        // latar yg lg jalan buat hewan lama jg ga boleh publish.
+        renderGeneration++
+        sprite = null
+        pendingDt = 0f
         yaw = (-PI / 2).toFloat()
         yawVelocity = 0f
         trickMode = 0
@@ -100,7 +121,18 @@ class PetInfoView(context: Context) : View(context), Choreographer.FrameCallback
 
     override fun onDetachedFromWindow() {
         stop()
+        renderThread?.quitSafely()
+        renderThread = null
+        renderHandler = null
         super.onDetachedFromWindow()
+    }
+
+    private fun ensureRenderHandler(): Handler {
+        renderHandler?.let { return it }
+        val thread = HandlerThread("pawfield-info-render")
+        thread.start()
+        renderThread = thread
+        return Handler(thread.looper).also { renderHandler = it }
     }
 
     // ---------- emote (trick asli upstream) ----------
@@ -219,16 +251,18 @@ class PetInfoView(context: Context) : View(context), Choreographer.FrameCallback
             renderAccum = 1f
         }
         renderAccum += dt
+        pendingDt = min(pendingDt + dt, 0.12f)
         val interval = FpsSetting.intervalSeconds(fpsProvider())
-        if (renderAccum >= interval) {
-            val stepDt = renderAccum
+        if (renderAccum >= interval && !renderBusy) {
             renderAccum = min(renderAccum - interval, interval)
-            renderSprite(stepDt)
-            invalidate()
+            val stepDt = pendingDt
+            pendingDt = 0f
+            requestRender(stepDt)
         }
     }
 
-    private fun renderSprite(stepDt: Float) {
+    /** Snapshot pose di UI thread, raster-nya di thread latar. */
+    private fun requestRender(stepDt: Float) {
         val pet = info ?: return
         if (width <= 0) return
         val wDp = width / density
@@ -243,32 +277,82 @@ class PetInfoView(context: Context) : View(context), Choreographer.FrameCallback
         }
         if (blinkT > 0) blinkT -= stepDt
         val eye = if (blinkT > 0) 0.05f else 1f
-        buffer.clear()
-        val packed = Pitterpat.render(
-            pet.idx, scale, trickMode, elapsed, yaw,
-            0f, 0f, 0f, 0f, eye, 0f, stepDt, buffer
-        )
-        if (packed != 0) {
-            val w = packed shr 16
-            val h = packed and 0xFFFF
-            var bmp = sprite
-            if (bmp == null || bmp.width != w || bmp.height != h) {
-                bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val idx = pet.idx
+        val mode = trickMode
+        val t = elapsed
+        val yawSnap = yaw
+        val generation = renderGeneration
+        renderBusy = true
+        ensureRenderHandler().post {
+            buffer.clear()
+            val packed = Pitterpat.render(
+                idx, scale, mode, t, yawSnap,
+                0f, 0f, 0f, 0f, eye, 0f, stepDt, buffer
+            )
+            if (packed != 0 && generation == renderGeneration) {
+                val w = packed shr 16
+                val h = packed and 0xFFFF
+                spriteSlot = (spriteSlot + 1) % spriteSlots.size
+                var bmp = spriteSlots[spriteSlot]
+                if (bmp == null || bmp.width != w || bmp.height != h) {
+                    bmp = if (bmp != null && bmp.isMutable &&
+                        bmp.allocationByteCount >= w * h * 4
+                    ) {
+                        bmp.reconfigure(w, h, Bitmap.Config.ARGB_8888)
+                        bmp
+                    } else {
+                        Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                    }
+                    spriteSlots[spriteSlot] = bmp
+                }
+                buffer.position(0)
+                bmp.copyPixelsFromBuffer(buffer)
+                bmp.prepareToDraw()
                 sprite = bmp
+                postInvalidate()
             }
-            buffer.position(0)
-            bmp.copyPixelsFromBuffer(buffer)
-            bmp.prepareToDraw()
+            renderBusy = false
         }
     }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         if (width <= 0 || height <= 0) return
+        // Latar statis (gradasi, halo, petak, shadow, bunga)
+        // di-pre-render sekali jd bitmap: onDraw tinggal blit +
+        // gambar sprite, ga bikin shader/parse warna tiap frame.
+        var bg = bgBitmap
+        if (bg == null || bg.width != width || bg.height != height) {
+            bg = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            val bgCanvas = Canvas(bg)
+            bgCanvas.scale(density, density)
+            drawBackground(bgCanvas, width / density, height / density)
+            bg.prepareToDraw()
+            bgBitmap = bg
+        }
+        canvas.drawBitmap(bg, 0f, 0f, null)
         val w = width / density
         val h = height / density
         canvas.save()
         canvas.scale(density, density)
+        val cx = w / 2f
+        val groundY = h * 0.66f
+        val spriteW = w * 0.78f
+        val spriteH = spriteW * 2.35f / 2.5f
+        // Sprite gede di tengah, kaki di groundY.
+        sprite?.let { bmp ->
+            val left = cx - spriteW / 2f
+            val top = groundY - spriteH * 0.74f
+            canvas.drawBitmap(
+                bmp, null,
+                RectF(left, top, left + spriteW, top + spriteH),
+                spritePaint
+            )
+        }
+        canvas.restore()
+    }
+
+    private fun drawBackground(canvas: Canvas, w: Float, h: Float) {
         // Latar pastel nyambung ladang: gradasi rumput lembut
         // + petak cahaya bulat di belakang sprite.
         paint.shader = LinearGradient(
@@ -347,18 +431,6 @@ class PetInfoView(context: Context) : View(context), Choreographer.FrameCallback
             canvas.drawCircle(fx, fy, 1f, paint)
         }
         paint.alpha = 255
-
-        // Sprite gede di tengah, kaki di groundY.
-        sprite?.let { bmp ->
-            val left = cx - spriteW / 2f
-            val top = groundY - spriteH * 0.74f
-            canvas.drawBitmap(
-                bmp, null,
-                RectF(left, top, left + spriteW, top + spriteH),
-                spritePaint
-            )
-        }
-        canvas.restore()
     }
 
     /** Buat verifikasi: yaw + mode skrng. */
