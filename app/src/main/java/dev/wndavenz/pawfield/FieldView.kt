@@ -1525,7 +1525,7 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
             val a = job.animal
             a.buffer.clear()
             val packed = Pitterpat.render(
-                a.def.idx, job.scale, job.mode, job.t, job.yaw, job.sit,
+                a.def.idx, job.scale, 1, job.mode, job.t, job.yaw, job.sit,
                 job.lean, job.headYaw, job.headPitch, job.eye, job.aux,
                 job.dt, a.buffer
             )

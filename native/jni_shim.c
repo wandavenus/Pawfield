@@ -24,11 +24,11 @@ Java_dev_wndavenz_pawfield_Pitterpat_init(JNIEnv *env, jobject thiz) {
    returns width<<16 | height (0 on failure). */
 JNIEXPORT jint JNICALL
 Java_dev_wndavenz_pawfield_Pitterpat_render(JNIEnv *env, jobject thiz,
-    jint idx, jfloat scale, jint mode, jfloat t, jfloat yaw, jfloat sit,
-    jfloat lean, jfloat headYaw, jfloat headPitch, jfloat eyeOpen,
-    jfloat aux, jfloat dt, jobject out) {
+    jint idx, jfloat scale, jint fine, jint mode, jfloat t, jfloat yaw,
+    jfloat sit, jfloat lean, jfloat headYaw, jfloat headPitch,
+    jfloat eyeOpen, jfloat aux, jfloat dt, jobject out) {
     (void)thiz;
-    const unsigned char *px = pp_render(idx, scale, 1, mode, t, yaw, 0.0f,
+    const unsigned char *px = pp_render(idx, scale, fine, mode, t, yaw, 0.0f,
         sit, lean, headYaw, headPitch, 0.0f, 0.0f, eyeOpen, aux, dt);
     int w = pp_width(), h = pp_height();
     if (!px || w <= 0 || h <= 0) return 0;

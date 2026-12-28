@@ -15,9 +15,17 @@ object Pitterpat {
 
     external fun init(): Int
 
-    /** Render satu sprite ke [out]; balik width shl 16 or height, 0 klo gagal. */
+    /**
+     * Render satu sprite ke [out]; balik width shl 16 or height,
+     * 0 klo gagal. [fine] 1 = supersampling 2x mesin (sprite
+     * kecil ladang), 0 = tanpa supersampling (sprite gede screen
+     * info: skala 320 + fine = 2,4 jt sampel SDF, raster ~65ms
+     * di Mi 9T, sprite cm update ~15fps walopun UI mulus; AA tepi
+     * mesin analitik dr jarak kontur, jd fine=0 di skala gede
+     * kualitasnya kejaga, sampelnya 4x lbh dikit).
+     */
     external fun render(
-        idx: Int, scale: Float, mode: Int, t: Float, yaw: Float,
+        idx: Int, scale: Float, fine: Int, mode: Int, t: Float, yaw: Float,
         sit: Float, lean: Float, headYaw: Float, headPitch: Float,
         eyeOpen: Float, aux: Float, dt: Float, out: ByteBuffer
     ): Int

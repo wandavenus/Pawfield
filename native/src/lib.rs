@@ -1177,4 +1177,58 @@ mod tests {
             }
         }
     }
+    // Screen info pet renders at scale 320; with fine supersampling
+    // that is a 1600x1504 SDF raster (~65ms on Mi 9T, sprite updates
+    // ~15fps). fine=false quarters the samples; edge AA is analytic
+    // (contour distance), so quality must stay: premultiplied, ink
+    // band dark, semi-transparent edge pixels present, and pixels
+    // close to the fine render of the same pose.
+    #[test]
+    fn fine_off_big_sprite_keeps_quality() {
+        let _serial = TEST_LOCK.lock().unwrap();
+        let mk = |fine: bool| Params {
+            scale: 320.0,
+            fine,
+            mode: MODE_IDLE,
+            t: 0.4,
+            yaw: -1.57,
+            lift: 0.0,
+            sit: 0.0,
+            lean: 0.0,
+            head_yaw: 0.0,
+            head_pitch: 0.0,
+            paw_l: 0.0,
+            paw_r: 0.0,
+            eye_open: 1.0,
+            aux: 0.5,
+            dt: 0.0,
+        };
+        let snap = |fine: bool| {
+            let (w, h, _) = render(1, &mk(fine));
+            let guard = STAGE.lock().unwrap();
+            (w, h, guard.as_ref().unwrap().bytes.clone())
+        };
+        let (w, h, coarse) = snap(false);
+        let (w2, h2, fine) = snap(true);
+        assert_eq!((w, h), (w2, h2));
+        assert!(w >= 700 && h >= 600, "big canvas expected, got {w}x{h}");
+        let mut semi = 0usize;
+        let mut diff = 0u64;
+        for (a, b) in coarse.chunks_exact(4).zip(fine.chunks_exact(4)) {
+            assert!(
+                a[0] as u16 <= a[3] as u16 + 1
+                    && a[1] as u16 <= a[3] as u16 + 1
+                    && a[2] as u16 <= a[3] as u16 + 1,
+                "fine=0 pixel not premultiplied: {a:?}"
+            );
+            if a[3] > 8 && a[3] < 247 {
+                semi += 1;
+            }
+            diff += (0..4).map(|i| a[i].abs_diff(b[i]) as u64).sum::<u64>();
+        }
+        assert!(semi > 200, "edge AA gone: only {semi} semi pixels");
+        let mean = diff as f64 / coarse.len() as f64;
+        assert!(mean < 6.0, "fine=0 drifts from fine=1: mean diff {mean:.2}");
+    }
+
 }

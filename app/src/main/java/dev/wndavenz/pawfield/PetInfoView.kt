@@ -285,8 +285,10 @@ class PetInfoView(context: Context) : View(context), Choreographer.FrameCallback
         renderBusy = true
         ensureRenderHandler().post {
             buffer.clear()
+            // fine=0: sprite gede skala 320 tanpa supersampling
+            // 2x (raster 800x752 bkn 1600x1504), AA tepi analitik.
             val packed = Pitterpat.render(
-                idx, scale, mode, t, yawSnap,
+                idx, scale, 0, mode, t, yawSnap,
                 0f, 0f, 0f, 0f, eye, 0f, stepDt, buffer
             )
             if (packed != 0 && generation == renderGeneration) {
