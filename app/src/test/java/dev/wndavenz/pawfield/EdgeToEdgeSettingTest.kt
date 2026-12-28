@@ -19,6 +19,21 @@ class EdgeToEdgeSettingTest {
     }
 
     @Test
+    fun modeBarPerPosisiToggle() {
+        // Nyala: bar transparan tampil. Mati: immersive
+        // sembunyi total (bkn bar berwarna, keputusan
+        // pemilik 2026-12-28).
+        assertEquals(
+            EdgeToEdgeSetting.BarsMode.TRANSPARENT,
+            EdgeToEdgeSetting.barsMode(true)
+        )
+        assertEquals(
+            EdgeToEdgeSetting.BarsMode.IMMERSIVE_HIDDEN,
+            EdgeToEdgeSetting.barsMode(false)
+        )
+    }
+
+    @Test
     fun kunciPersistStabil() {
         assertEquals("edge_to_edge", EdgeToEdgeSetting.PREF_KEY)
     }

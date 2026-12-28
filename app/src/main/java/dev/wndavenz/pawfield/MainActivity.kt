@@ -727,7 +727,8 @@ class MainActivity : Activity() {
         })
         edgeTexts.addView(TextView(this).apply {
             text = "Status bar + gesture bar transparan, field " +
-                "sampe belakang bar. Mati: bar sistem normal."
+                "sampe belakang bar. Mati: full screen, bar " +
+                "sembunyi, swipe dr tepi buat munculin."
             textSize = 11.5f
             setTextColor(Color.rgb(96, 122, 102))
         })
@@ -986,6 +987,9 @@ class MainActivity : Activity() {
         if (android.os.Build.VERSION.SDK_INT >= 29) {
             dialog.window?.decorView?.isForceDarkAllowed = false
         }
+        // Mode bar dialog ngikut toggle (immersive tetep
+        // sembunyi pas dialog kebuka).
+        dialog.window?.let { applyBarsMode(it) }
     }
 
     /** Preview field: painter yg sama dgn backdrop live. */
@@ -1098,13 +1102,14 @@ class MainActivity : Activity() {
      * Status bar + indikator gesture (perintah pemilik):
      * edge-to-edge nyala = bar transparan, field gambar sampe
      * ke belakang bar, kontrol inset aman lewat WindowInsets.
-     * Mati = bar sistem normal ga transparan (warna pastel
-     * terang + ikon gelap biar kontras), decor fit window jd
-     * field ga gambar ke belakang bar, inset kontrol nol
-     * krna sistem udh ngasih ruangnya. Pilihan kesimpen,
-     * default nyala. Catatan: Android 15+ maksa edge-to-edge
-     * di targetSdk 36, toggle mati efektif di API <= 34
-     * (Mi 9T pemilik API 30 kena).
+     * Mati = immersive full screen (keputusan pemilik
+     * 2026-12-28): bar sembunyi total, field full layar,
+     * swipe dr tepi munculin bar sementara lalu sembunyi lg
+     * sendiri. Ga ada lg mode bar berwarna (pastel 1.17
+     * dihapus). Inset kontrol di mode mati pake ukuran bar
+     * ignoring-visibility, jd gear/panel/dialog posisinya
+     * sama persis di dua mode + ga lompat pas bar transient
+     * muncul/hilang. Pilihan kesimpen, default nyala.
      */
     // API bar transparan ini deprecated di Android 15+
     // (compileSdk 36) krna edge-to-edge dipaksa sistem di
@@ -1114,17 +1119,16 @@ class MainActivity : Activity() {
     @Suppress("DEPRECATION")
     private fun setupTransparentBars(root: FrameLayout) {
         root.setOnApplyWindowInsetsListener { _, insets ->
-            if (!edgeToEdge) {
-                // Decor fit window: sistem udh motong ruang bar,
-                // kontrol ga perlu digeser lg.
-                insetTop = 0; insetBottom = 0
-                insetLeft = 0; insetRight = 0
-            } else if (android.os.Build.VERSION.SDK_INT >= 30) {
-                val bars = insets.getInsets(
-                    WindowInsets.Type.statusBars() or
-                        WindowInsets.Type.navigationBars() or
-                        WindowInsets.Type.displayCutout()
-                )
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                val types = WindowInsets.Type.statusBars() or
+                    WindowInsets.Type.navigationBars() or
+                    WindowInsets.Type.displayCutout()
+                // Mode mati (immersive): ukuran bar tetep
+                // dihitung walau bar sembunyi, biar kontrol
+                // ga lompat pas bar transient muncul/hilang
+                // dan ga ketutup bar pas lg tampil.
+                val bars = if (edgeToEdge) insets.getInsets(types)
+                    else insets.getInsetsIgnoringVisibility(types)
                 insetTop = bars.top; insetBottom = bars.bottom
                 insetLeft = bars.left; insetRight = bars.right
             } else {
@@ -1145,46 +1149,73 @@ class MainActivity : Activity() {
 
     @Suppress("DEPRECATION")
     private fun applyEdgeToEdge(root: FrameLayout) {
-        val on = edgeToEdge
         if (android.os.Build.VERSION.SDK_INT >= 30) {
-            window.setDecorFitsSystemWindows(!on)
+            // Dua mode sama-sama field full layar di belakang
+            // bar; bedanya cm bar tampil transparan atau
+            // sembunyi total.
+            window.setDecorFitsSystemWindows(false)
         }
-        // Mati: bar pastel terang sama windowBackground, ikon
-        // gelap tetep kontras di dua mode.
-        window.statusBarColor =
-            if (on) Color.TRANSPARENT else Color.rgb(185, 232, 178)
-        window.navigationBarColor =
-            if (on) Color.TRANSPARENT else Color.rgb(185, 232, 178)
+        applyBarsMode(window)
+        root.requestApplyInsets()
+    }
+
+    /**
+     * Mode bar buat satu window (activity + dialog, yg
+     * jendelanya terpisah): nyala = transparan tampil,
+     * mati = immersive sembunyi total, swipe tepi =
+     * transient. Bar ga pernah berwarna lg.
+     */
+    @Suppress("DEPRECATION")
+    private fun applyBarsMode(win: android.view.Window) {
+        val immersive = EdgeToEdgeSetting.barsMode(edgeToEdge) ==
+            EdgeToEdgeSetting.BarsMode.IMMERSIVE_HIDDEN
+        win.statusBarColor = Color.TRANSPARENT
+        win.navigationBarColor = Color.TRANSPARENT
         if (android.os.Build.VERSION.SDK_INT >= 29) {
-            window.isStatusBarContrastEnforced = !on
-            window.isNavigationBarContrastEnforced = !on
+            win.isStatusBarContrastEnforced = false
+            win.isNavigationBarContrastEnforced = false
         }
         if (android.os.Build.VERSION.SDK_INT >= 30) {
-            window.insetsController?.setSystemBarsAppearance(
-                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
-                    WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
-                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
-                    WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
-            )
+            win.insetsController?.apply {
+                setSystemBarsAppearance(
+                    WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                        WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
+                    WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                        WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                )
+                val bars = WindowInsets.Type.statusBars() or
+                    WindowInsets.Type.navigationBars()
+                if (immersive) {
+                    // Swipe dr tepi: bar muncul sementara,
+                    // sembunyi lg sendiri (immersive sticky).
+                    systemBarsBehavior =
+                        WindowInsetsController
+                            .BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                    hide(bars)
+                } else {
+                    systemBarsBehavior =
+                        WindowInsetsController.BEHAVIOR_DEFAULT
+                    show(bars)
+                }
+            }
         } else {
             // API 26-29: insetsController/getInsets(Type) blm
             // ada (crash launch, audit 1.16). Jalur lama via
-            // flag; layout fullscreen cm pas edge-to-edge nyala.
+            // flag; mode mati = immersive sticky klasik
+            // (swipe tepi munculin bar sementara).
             @Suppress("DEPRECATION")
-            window.decorView.systemUiVisibility =
+            win.decorView.systemUiVisibility =
                 View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or
                     View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR or
-                    if (on) View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
-                        View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
-                        View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+                    if (immersive)
+                        View.SYSTEM_UI_FLAG_FULLSCREEN or
+                            View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
                     else 0
         }
-        if (!on) {
-            insetTop = 0; insetBottom = 0
-            insetLeft = 0; insetRight = 0
-            applyControlInsets()
-        }
-        root.requestApplyInsets()
     }
 
     private fun applyControlInsets() {
@@ -1234,8 +1265,17 @@ class MainActivity : Activity() {
         }
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        // Balik dr recents / dialog sistem nutup bs bikin bar
+        // nongol lg di mode immersive; terapin ulang mode bar
+        // tiap window dapet fokus lg.
+        if (hasFocus) rootRef?.let { applyEdgeToEdge(it) }
+    }
+
     override fun onResume() {
         super.onResume()
+        rootRef?.let { applyEdgeToEdge(it) }
         if (infoRoot.visibility == View.VISIBLE) petInfoView.start()
         else field.resume()
         // Audio jalan selama app di depan (termasuk screen
@@ -1295,5 +1335,6 @@ class MainActivity : Activity() {
             .setMessage(text)
             .setPositiveButton("Tutup", null)
             .show()
+        activeDialog?.window?.let { applyBarsMode(it) }
     }
 }
