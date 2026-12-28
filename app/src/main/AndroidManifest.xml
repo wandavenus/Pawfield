@@ -6,7 +6,8 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:theme="@style/Theme.Pawfield"
         android:allowBackup="false"
-        android:supportsRtl="true">
+        android:supportsRtl="true"
+        android:enableOnBackInvokedCallback="true">
         <!-- Hardware acceleration TETAP nyala. Outline putih di
              Mi 9T pemilik ternyata Force Dark HWUI/MIUI (mode malam
              nyala): inversi warna non-linear di jalur GPU ngubah

@@ -214,3 +214,70 @@ class SettingsPanelVisibilityTest {
         assertFalse(SettingsPanelVisibility.shouldShowScrim(false, true))
     }
 }
+
+class FloatingButtonsVisibilityTest {
+
+    @Test
+    fun tombolTampilDiLadangBersih() {
+        assertTrue(FloatingButtonsVisibility.shouldShow(false, false, false))
+    }
+
+    @Test
+    fun tombolSembunyiPasPanelDialogAtwInfoKebuka() {
+        // Screenshot 1.14: gear + bunga nongol di atas panel.
+        assertFalse(FloatingButtonsVisibility.shouldShow(true, false, false))
+        assertFalse(FloatingButtonsVisibility.shouldShow(false, true, false))
+        assertFalse(FloatingButtonsVisibility.shouldShow(false, false, true))
+        assertFalse(FloatingButtonsVisibility.shouldShow(true, true, true))
+    }
+
+    @Test
+    fun dialogPetSembunyiPasPanelKebuka() {
+        // Panel 74% tinggi layar + dialog bawah bs tabrakan
+        // visual, terutama landscape.
+        assertFalse(PetDialogVisibility.shouldShow(true, false, true))
+        assertTrue(PetDialogVisibility.shouldShow(true, false, false))
+    }
+}
+
+class BackNavigationTest {
+
+    @Test
+    fun urutanBackPersisPerilakuLama() {
+        // Screen info menang atas semuanya.
+        assertEquals(
+            BackNavigation.Action.CLOSE_INFO,
+            BackNavigation.decide(true, true, true, true)
+        )
+        // Subhalaman settings balik ke daftar judul dl.
+        assertEquals(
+            BackNavigation.Action.SETTINGS_PAGE_BACK,
+            BackNavigation.decide(false, true, true, true)
+        )
+        // Panel di daftar judul: nutup panel, bkn keluar zoom.
+        assertEquals(
+            BackNavigation.Action.CLOSE_SETTINGS,
+            BackNavigation.decide(false, true, false, true)
+        )
+        // Ladang fokus zoom: keluar zoom dl.
+        assertEquals(
+            BackNavigation.Action.CLEAR_FOCUS,
+            BackNavigation.decide(false, false, false, true)
+        )
+        // Ladang bersih: keluar app.
+        assertEquals(
+            BackNavigation.Action.EXIT,
+            BackNavigation.decide(false, false, false, false)
+        )
+        // Subpage tanpa panel (state ga mungkin) ga nyangkut:
+        // jatuh ke fokus/exit, bkn settings.
+        assertEquals(
+            BackNavigation.Action.CLEAR_FOCUS,
+            BackNavigation.decide(false, false, true, true)
+        )
+        assertEquals(
+            BackNavigation.Action.EXIT,
+            BackNavigation.decide(false, false, true, false)
+        )
+    }
+}

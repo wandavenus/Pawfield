@@ -8,7 +8,10 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.widget.FrameLayout
@@ -33,6 +36,7 @@ class MainActivity : Activity() {
     private lateinit var fieldButton: TextView
     private lateinit var gearButton: TextView
     private var settingsPage: String? = null
+    private var fieldDialogOpen = false
     private var insetTop = 0
     private var insetBottom = 0
     private lateinit var prefsRef: android.content.SharedPreferences
@@ -190,6 +194,7 @@ class MainActivity : Activity() {
 
         setContentView(root)
         setupTransparentBars(root)
+        registerBackCallback()
     }
 
     /**
@@ -216,6 +221,44 @@ class MainActivity : Activity() {
             } else {
                 View.GONE
             }
+        // Panel kebuka: tombol melayang + dialog info pet
+        // sembunyi biar panel bersih (gear/bunga ga nongol di
+        // atas panel, dialog bawah ga tabrakan panel 74%
+        // tinggi layar). Panel nutup: balik muncul klo masi
+        // fokus di ladang.
+        updateFloatingButtons()
+        if (::petDialog.isInitialized) {
+            if (PetDialogVisibility.shouldShow(
+                    focusedPet != null, infoOpen, open
+                )
+            ) {
+                showPetDialog()
+            } else {
+                hidePetDialog()
+            }
+        }
+    }
+
+    /**
+     * Gear + tombol Field Tambahan cm tampil di ladang bersih:
+     * sembunyi pas panel pengaturan / dialog Field Tambahan /
+     * screen info pet kebuka, balik muncul pas ketutup.
+     * Tap-luar (scrim) + back tetep nutup panel spt biasa.
+     */
+    private fun updateFloatingButtons() {
+        if (!::gearButton.isInitialized) return
+        val show = FloatingButtonsVisibility.shouldShow(
+            settingsPanelOpen =
+                ::settingsPanel.isInitialized &&
+                    settingsPanel.visibility == View.VISIBLE,
+            fieldDialogOpen = fieldDialogOpen,
+            infoScreenOpen =
+                ::infoRoot.isInitialized &&
+                    infoRoot.visibility == View.VISIBLE
+        )
+        val vis = if (show) View.VISIBLE else View.GONE
+        gearButton.visibility = vis
+        fieldButton.visibility = vis
     }
 
     private fun buildPetDialog(): LinearLayout {
@@ -293,7 +336,10 @@ class MainActivity : Activity() {
         // tanpa ini dia ngambang di atas screen info). Balik
         // muncul pas closePetInfo klo masi mode fokus.
         if (PetDialogVisibility.shouldShow(
-                info != null, infoRoot.visibility == View.VISIBLE
+                info != null,
+                infoRoot.visibility == View.VISIBLE,
+                ::settingsPanel.isInitialized &&
+                    settingsPanel.visibility == View.VISIBLE
             )
         ) {
             showPetDialog()
@@ -382,6 +428,7 @@ class MainActivity : Activity() {
         setSettingsPanelOpen(false, sound = false)
         audio.playSfx(AudioAssets.UI_CONFIRM)
         infoRoot.visibility = View.VISIBLE
+        updateFloatingButtons()
         infoRoot.alpha = 0f
         infoRoot.animate().alpha(1f).setDuration(220).start()
         // Ladang pause render di belakang screen info.
@@ -395,6 +442,7 @@ class MainActivity : Activity() {
         petInfoView.stop()
         infoRoot.animate().cancel()
         infoRoot.visibility = View.GONE
+        updateFloatingButtons()
         infoRoot.alpha = 1f
         field.resume()
         // Balik ke ladang: dialog muncul lg klo masi mode fokus
@@ -405,18 +453,58 @@ class MainActivity : Activity() {
         }
     }
 
-    @Deprecated("Deprecated in Java")
-    override fun onBackPressed() {
-        when {
-            infoRoot.visibility == View.VISIBLE -> closePetInfo()
+    /**
+     * Back tanpa onBackPressed deprecated: API 33+ lewat
+     * OnBackInvokedDispatcher (jalur predictive back modern),
+     * di bawah itu tombol back fisik ditangkep di
+     * dispatchKeyEvent. Dialog AlertDialog (Field Tambahan,
+     * lisensi) jendela terpisah, back-nya ditangani dialog
+     * sendiri duluan di kedua jalur. Urutan aksinya persis
+     * perilaku lama, dipin di BackNavigation + unit test.
+     */
+    private fun registerBackCallback() {
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                OnBackInvokedCallback { handleBack() }
+            )
+        }
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (android.os.Build.VERSION.SDK_INT < 33 &&
+            event.keyCode == KeyEvent.KEYCODE_BACK
+        ) {
+            // DOWN dimakan biar ga bunyi/beep, aksi di UP
+            // spt onBackPressed lama.
+            if (event.action == KeyEvent.ACTION_UP &&
+                !event.isCanceled
+            ) {
+                handleBack()
+            }
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    private fun handleBack() {
+        when (BackNavigation.decide(
+            infoScreenOpen = infoRoot.visibility == View.VISIBLE,
+            settingsPanelOpen =
+                settingsPanel.visibility == View.VISIBLE,
+            settingsSubpageOpen = settingsPage != null,
+            hasPetFocus = field.hasPetFocus
+        )) {
+            BackNavigation.Action.CLOSE_INFO -> closePetInfo()
             // Back pas panel pengaturan kebuka: nutup panel dl,
             // bkn keluar zoom / keluar app.
-            settingsPanel.visibility == View.VISIBLE && settingsPage != null ->
+            BackNavigation.Action.SETTINGS_PAGE_BACK ->
                 showSettingsPage(null)
-            settingsPanel.visibility == View.VISIBLE ->
+            BackNavigation.Action.CLOSE_SETTINGS ->
                 setSettingsPanelOpen(false)
-            field.hasPetFocus -> field.clearPetFocus()
-            else -> super.onBackPressed()
+            BackNavigation.Action.CLEAR_FOCUS ->
+                field.clearPetFocus()
+            BackNavigation.Action.EXIT -> finish()
         }
     }
 
@@ -807,6 +895,12 @@ class MainActivity : Activity() {
                 audio.playSfx(AudioAssets.UI_DIALOG_CLOSE)
             }
             .create()
+        dialog.setOnDismissListener {
+            fieldDialogOpen = false
+            updateFloatingButtons()
+        }
+        fieldDialogOpen = true
+        updateFloatingButtons()
         dialog.show()
         // Dialog jg opt-out Force Dark (jendela terpisah dr root).
         if (android.os.Build.VERSION.SDK_INT >= 29) {
@@ -915,6 +1009,12 @@ class MainActivity : Activity() {
      * Kontrol inset aman lewat WindowInsets: tombol/panel/
      * dialog digeser sejauh inset, field tetep full.
      */
+    // API bar transparan ini deprecated di Android 15+
+    // (compileSdk 36) krna edge-to-edge dipaksa sistem di
+    // sana, jd panggilan ini no-op di HP baru. Di API 26-34
+    // (Mi 9T pemilik API 30) justru ini yg bikin status bar
+    // + gesture bar transparan, jd sengaja dipertahanin.
+    @Suppress("DEPRECATION")
     private fun setupTransparentBars(root: FrameLayout) {
         if (android.os.Build.VERSION.SDK_INT >= 30) {
             window.setDecorFitsSystemWindows(false)

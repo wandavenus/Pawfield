@@ -174,8 +174,57 @@ object PetGesture {
  * di-unit-test.
  */
 object PetDialogVisibility {
-    fun shouldShow(hasFocus: Boolean, infoScreenOpen: Boolean): Boolean =
-        hasFocus && !infoScreenOpen
+    fun shouldShow(
+        hasFocus: Boolean,
+        infoScreenOpen: Boolean,
+        settingsPanelOpen: Boolean = false
+    ): Boolean =
+        hasFocus && !infoScreenOpen && !settingsPanelOpen
+}
+
+/**
+ * Tombol melayang gear + Field Tambahan: cm tampil di ladang
+ * bersih. Pas panel pengaturan / dialog Field Tambahan /
+ * screen info pet kebuka dia sembunyi, biar ga nongol di
+ * dalam/di atas panel (screenshot pemilik 1.14: gear di
+ * header panel, bunga nempel tepi kartu Umum). Balik muncul
+ * pas semuanya ketutup. Murni biar bs di-unit-test.
+ */
+object FloatingButtonsVisibility {
+    fun shouldShow(
+        settingsPanelOpen: Boolean,
+        fieldDialogOpen: Boolean,
+        infoScreenOpen: Boolean
+    ): Boolean =
+        !settingsPanelOpen && !fieldDialogOpen && !infoScreenOpen
+}
+
+/**
+ * Urutan tombol back, persis perilaku lama onBackPressed:
+ * screen info dl, trus subhalaman settings balik ke daftar
+ * judul, trus panel nutup, trus keluar zoom fokus, terakhir
+ * keluar app. Dipisah murni biar bs di-unit-test semua
+ * kombinasinya pas migrasi ke OnBackInvokedCallback.
+ */
+object BackNavigation {
+    enum class Action {
+        CLOSE_INFO, SETTINGS_PAGE_BACK, CLOSE_SETTINGS,
+        CLEAR_FOCUS, EXIT
+    }
+
+    fun decide(
+        infoScreenOpen: Boolean,
+        settingsPanelOpen: Boolean,
+        settingsSubpageOpen: Boolean,
+        hasPetFocus: Boolean
+    ): Action = when {
+        infoScreenOpen -> Action.CLOSE_INFO
+        settingsPanelOpen && settingsSubpageOpen ->
+            Action.SETTINGS_PAGE_BACK
+        settingsPanelOpen -> Action.CLOSE_SETTINGS
+        hasPetFocus -> Action.CLEAR_FOCUS
+        else -> Action.EXIT
+    }
 }
 
 /**

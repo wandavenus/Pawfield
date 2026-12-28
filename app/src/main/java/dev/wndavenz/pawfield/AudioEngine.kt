@@ -32,6 +32,21 @@ class AudioEngine(private val context: Context) {
     var sfxVolume: Int = VolumeSetting.DEFAULT_SFX
 
     private val handler = Handler(Looper.getMainLooper())
+    /**
+     * Jalanin operasi audio yg boleh gagal diam-diam: error
+     * MediaPlayer/SoundPool/focus (IllegalState pas player udh
+     * release, dsb) ga boleh crash app, cukup operasinya
+     * dilewatin. Pengganti runCatching statement yg return
+     * value-nya ga kepake (warning compiler 1.14).
+     */
+    private inline fun swallow(block: () -> Unit) {
+        try {
+            block()
+        } catch (_: Throwable) {
+            // Sengaja ditelen, lihat komentar di atas.
+        }
+    }
+
     private val rnd = Random.Default
     private var running = false
     private var duckFactor = 1f
@@ -72,7 +87,7 @@ class AudioEngine(private val context: Context) {
             player = newPlayer() ?: return
             nextPlayer = newPlayer()
             nextPlayer?.let { n ->
-                runCatching { player?.setNextMediaPlayer(n) }
+                swallow { player?.setNextMediaPlayer(n) }
             }
         }
 
@@ -97,7 +112,7 @@ class AudioEngine(private val context: Context) {
                 nextPlayer = done
                 player?.setNextMediaPlayer(done)
             }.onFailure {
-                runCatching { done.release() }
+                swallow { done.release() }
             }
             applyVolume()
         }
@@ -106,21 +121,21 @@ class AudioEngine(private val context: Context) {
             val p = player ?: return
             val v = VolumeSetting.gain(musicVolume) * categoryGain *
                 weight * duckFactor
-            runCatching { p.setVolume(v, v) }
-            runCatching { nextPlayer?.setVolume(v, v) }
+            swallow { p.setVolume(v, v) }
+            swallow { nextPlayer?.setVolume(v, v) }
             val shouldPlay = running && !focusPaused &&
                 musicVolume > 0 && weight > 0.004f
-            runCatching {
+            swallow {
                 if (shouldPlay && !p.isPlaying) p.start()
                 else if (!shouldPlay && p.isPlaying) p.pause()
             }
         }
 
         fun release() {
-            runCatching { player?.setOnCompletionListener(null) }
-            runCatching { nextPlayer?.setOnCompletionListener(null) }
-            runCatching { player?.release() }
-            runCatching { nextPlayer?.release() }
+            swallow { player?.setOnCompletionListener(null) }
+            swallow { nextPlayer?.setOnCompletionListener(null) }
+            swallow { player?.release() }
+            swallow { nextPlayer?.release() }
             player = null
             nextPlayer = null
             weight = 0f
@@ -216,7 +231,7 @@ class AudioEngine(private val context: Context) {
     fun release() {
         stop()
         loops.forEach { it.release() }
-        runCatching { soundPool?.release() }
+        swallow { soundPool?.release() }
         soundPool = null
         sfxIds.clear()
     }
@@ -230,12 +245,12 @@ class AudioEngine(private val context: Context) {
             .setWillPauseWhenDucked(false)
             .build()
         focusRequest = req
-        runCatching { audioManager.requestAudioFocus(req) }
+        swallow { audioManager.requestAudioFocus(req) }
     }
 
     private fun abandonFocus() {
         focusRequest?.let {
-            runCatching { audioManager.abandonAudioFocusRequest(it) }
+            swallow { audioManager.abandonAudioFocusRequest(it) }
         }
         focusRequest = null
     }
@@ -248,7 +263,7 @@ class AudioEngine(private val context: Context) {
             .build()
         soundPool = pool
         for (name in AudioAssets.ALL_SFX) {
-            runCatching {
+            swallow {
                 context.assets.openFd("audio/$name.ogg").use { fd ->
                     sfxIds[name] = pool.load(fd, 1)
                 }
@@ -264,7 +279,7 @@ class AudioEngine(private val context: Context) {
         val v = (VolumeSetting.gain(sfxVolume) * gainScale * duckFactor)
             .coerceIn(0f, 1f)
         if (v <= 0f) return
-        runCatching { soundPool?.play(id, v, v, 1, 0, 1f) }
+        swallow { soundPool?.play(id, v, v, 1, 0, 1f) }
     }
 
     /** Sfx hewan pas diketuk: variasi acak + tap lembut di bawahnya. */
