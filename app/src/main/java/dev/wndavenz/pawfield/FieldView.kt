@@ -767,7 +767,7 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
         env.pending.removeAll { p ->
             if (env.clock < p.at) false else {
                 val a = byId(p.id)
-                if (a.trick != null || evCur != null) {
+                if (a.trick != null || inEvent(a)) {
                     // Sibuk: antri ulang, jangan dibuang.
                     p.at = env.clock + 5f
                     false
@@ -800,9 +800,10 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
         blendWeights(env.weatherWeights, env.weather, dt / 9f)
         blendWeights(env.seasonWeights, env.season, dt / 20f)
         if (env.rainbow > 0) env.rainbow -= dt
-        if (precipW() > 0.35f && evCur == null) {
+        if (precipW() > 0.35f) {
             for (a in animals) {
-                if (a.trick != null || (a.state != "idle" && a.state != "sit")) continue
+                if (a.trick != null || inEvent(a) ||
+                    (a.state != "idle" && a.state != "sit")) continue
                 a.shakeIn -= dt
                 if (a.shakeIn <= 0) {
                     a.shakeIn = 16f + rnd.nextFloat() * 24f
@@ -1287,14 +1288,18 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
         var phase = "lineup"
         var winner: String? = null
         var woke = false
+        // Event mini: peserta di order, bubble chat di atas
+        // speaker (atau hati di atas laughIds buat becanda).
+        var speakerId: String? = null
+        var bubbleStart = 0f
+        var bubbleDur = 0f
+        var laughIds: Set<String> = emptySet()
+        var performerIdx = 0
     }
 
-    private val eventDurs = mapOf(
-        "picnic" to 34f, "parade" to 28f, "chase" to 20f,
-        "nap" to 26f, "race" to 18f
-    )
+    private val eventDurs = EventCatalog.DURATIONS
     private var evCur: Event? = null
-    private var evNextIn = 45f + rnd.nextFloat() * 75f
+    private var evNextIn = EventCatalog.delaySeconds(rnd.nextFloat())
     private var evLast = ""
 
     private fun envelope(t: Float, dur: Float, fadeIn: Float, fadeOut: Float) =
@@ -1341,16 +1346,55 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
                     }
                 }
             }
+            in EventCatalog.MINI -> {
+                // Peserta acak; titik kumpul di tengah-tengah
+                // mereka (diklem ke area tengah field) biar
+                // jalan masuknya ga jauh. Sapa ketemu di titik
+                // tengah field-ish, bkn di posisi salah satu.
+                val picked = animals.shuffled(rnd)
+                    .take(EventCatalog.participants(type))
+                ev.order = picked.map { it.id }
+                ev.center = if (type == "greet") floatArrayOf(
+                    0.35f + rnd.nextFloat() * 0.3f,
+                    0.4f + rnd.nextFloat() * 0.3f
+                ) else floatArrayOf(
+                    (picked.map { it.x }.average().toFloat() / max(1f, W))
+                        .coerceIn(0.3f, 0.7f),
+                    ((picked.map { it.y }.average().toFloat() - fieldTop) /
+                        max(1f, fieldBottom - fieldTop)).coerceIn(0.35f, 0.75f)
+                )
+                picked.forEachIndexed { i, a ->
+                    ev.angles[a.id] = when (type) {
+                        "chat", "greet" -> if (i == 0) PI.toFloat() else 0f
+                        "story" -> (-PI / 2 + i * PI * 2 / 3).toFloat()
+                        else -> 0f // joke: slot diatur per peran
+                    }
+                }
+                ev.nextTrickAt = 2.2f
+            }
         }
-        for (a in animals) a.graze = 0f
+        val scoped = if (type in EventCatalog.MINI)
+            animals.filter { it.id in ev.order } else animals
+        for (a in scoped) a.graze = 0f
         evCur = ev
         evLast = type
     }
 
+    /** Hewan ini lg dikontrol event? Mini cm peserta. */
+    private fun inEvent(a: Animal): Boolean {
+        val ev = evCur ?: return false
+        return ev.type !in EventCatalog.MINI || a.id in ev.order
+    }
+
     private fun endEvent() {
+        val ev = evCur
         evCur = null
-        evNextIn = 45f + rnd.nextFloat() * 75f
-        for (a in animals) {
+        evNextIn = EventCatalog.delaySeconds(rnd.nextFloat())
+        // Event mini: cm peserta yg direset; pet lain lg
+        // bebas jalan/trick, jangan diganggu.
+        val scoped = if (ev != null && ev.type in EventCatalog.MINI)
+            animals.filter { it.id in ev.order } else animals
+        for (a in scoped) {
             a.leanAmt = 0f; a.eyeK = 1f; a.lookUp = 0f
             if (a.trick == null) {
                 a.state = "idle"
@@ -1418,6 +1462,61 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
                     val cat = byId("cat"); val alex = byId("alex")
                     if (cat.trick == null) startTrick(cat, 6)
                     if (alex.trick == null) startTrick(alex, 0)
+                }
+            }
+            "chat", "story" -> {
+                // Gantian ngomong tiap 2,4 dtk sesudah kumpul;
+                // bubble + angguk di speaker, yg lain nyimak.
+                if (ev.t >= 2f && ev.t < ev.dur - 1.2f &&
+                    ev.t >= ev.bubbleStart + ev.bubbleDur
+                ) {
+                    ev.speakerId = ev.order[ev.turn % ev.order.size]
+                    ev.turn++
+                    ev.bubbleStart = ev.t
+                    ev.bubbleDur = 2.4f
+                }
+                if (ev.t >= ev.dur - 1.2f) ev.speakerId = null
+            }
+            "greet" -> {
+                // Bubble sapa bergantian, trick lambai/putar
+                // gantian di 2,2 + 5,2 dtk, trus pisah.
+                if (ev.t >= 1.6f && ev.t < ev.dur - 2.5f &&
+                    ev.t >= ev.bubbleStart + ev.bubbleDur
+                ) {
+                    ev.speakerId = ev.order[ev.turn % ev.order.size]
+                    ev.turn++
+                    ev.bubbleStart = ev.t
+                    ev.bubbleDur = 1.8f
+                }
+                if (ev.t >= ev.dur - 2.5f) ev.speakerId = null
+                if (ev.t >= ev.nextTrickAt && ev.nextTrickAt < ev.dur - 2.5f) {
+                    val a = byId(ev.order[if (ev.nextTrickAt < 4f) 0 else 1])
+                    if (a.trick == null) {
+                        val moves = pleasant[a.id]!!
+                        startTrick(a, moves[rnd.nextInt(moves.size)])
+                    }
+                    ev.nextTrickAt += 3f
+                }
+            }
+            "joke" -> {
+                // Satu pet trick, dua lain ketawa (hati +
+                // lompat kecil); performer ganti di tengah.
+                if (ev.t >= ev.nextTrickAt && ev.t < ev.dur - 2f) {
+                    val performer = byId(ev.order[ev.performerIdx])
+                    if (performer.trick == null) {
+                        val moves = pleasant[performer.id]!!
+                        startTrick(performer, moves[rnd.nextInt(moves.size)])
+                    }
+                    ev.laughIds = ev.order
+                        .filterIndexed { i, _ -> i != ev.performerIdx }
+                        .toSet()
+                    ev.bubbleStart = ev.t + 0.6f
+                    ev.bubbleDur = 2.6f
+                    ev.performerIdx = (ev.performerIdx + 1) % ev.order.size
+                    ev.nextTrickAt = ev.t + 5.5f
+                }
+                if (ev.t >= ev.bubbleStart + ev.bubbleDur) {
+                    ev.laughIds = emptySet()
                 }
             }
             "race" -> {
@@ -1573,6 +1672,78 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
                     faceDir(a, side * 0.4f, 0.9f, dt)
                 }
             }
+            "chat", "greet" -> {
+                val ang = ev.angles[a.id] ?: 0f
+                val spacing = baseW * 0.42f
+                // Sapa: 2,5 dtk terakhir jalan pisah keluar.
+                val out = if (ev.type == "greet" &&
+                    ev.t >= ev.dur - 2.5f
+                ) baseW * 0.95f else spacing
+                val sx = fx(ev.center[0]) + cos(ang) * out
+                val sy = fy(ev.center[1]) + sin(ang) * out * 0.45f
+                if (moveToward(a, sx, sy, dt, 0.95f, 14f) <= 14f) {
+                    rest(a, "idle", dt)
+                    facePoint(a, fx(ev.center[0]), fy(ev.center[1]), dt)
+                    if (a.id == ev.speakerId) {
+                        // Angguk kecil pas lg ngomong.
+                        a.leanAmt = 0.10f *
+                            sin((ev.t - ev.bubbleStart) * 5.2f)
+                        a.lookUp = 0.25f
+                    } else {
+                        a.eyeK = 0.85f
+                    }
+                }
+            }
+            "story" -> {
+                val ang = ev.angles[a.id] ?: 0f
+                val rx = min(W * 0.3f, baseW * 0.62f)
+                val sx = fx(ev.center[0]) + cos(ang) * rx
+                val sy = fy(ev.center[1]) + sin(ang) * rx * 0.45f
+                if (moveToward(a, sx, sy, dt, 0.95f, 14f) <= 14f) {
+                    rest(a, "sit", dt)
+                    facePoint(a, fx(ev.center[0]), fy(ev.center[1]), dt)
+                    if (a.id == ev.speakerId) {
+                        a.leanAmt = 0.10f *
+                            sin((ev.t - ev.bubbleStart) * 5.2f)
+                        a.lookUp = 0.25f
+                    } else {
+                        a.eyeK = 0.85f
+                    }
+                }
+            }
+            "joke" -> {
+                val idx = ev.order.indexOf(a.id)
+                // Performer berikutnya yg tampil di tengah;
+                // dua lain di kiri-kanan agak depan, hadap dia.
+                val curIdx = if (ev.t < 2.2f) 0 else
+                    (ev.performerIdx + ev.order.size - 1) % ev.order.size
+                val performer = byId(ev.order[curIdx])
+                val isPerformer = a.id == performer.id
+                val slot = when {
+                    isPerformer || ev.t < 2.2f && idx == 0 ->
+                        floatArrayOf(fx(ev.center[0]), fy(ev.center[1]))
+                    idx == 1 || (idx == 0 && !isPerformer) ->
+                        floatArrayOf(fx(ev.center[0]) - baseW * 0.72f,
+                            fy(ev.center[1]) + baseW * 0.16f)
+                    else -> floatArrayOf(fx(ev.center[0]) + baseW * 0.72f,
+                        fy(ev.center[1]) + baseW * 0.16f)
+                }
+                if (moveToward(a, slot[0], slot[1], dt, 0.95f, 14f) <= 14f) {
+                    rest(a, "idle", dt)
+                    if (isPerformer) {
+                        faceDir(a, side * 0.5f, 0.85f, dt)
+                    } else {
+                        facePoint(a, performer.x, performer.y, dt)
+                        if (a.id in ev.laughIds) {
+                            // Ketawa: mata nyipit + lean goyang;
+                            // lompat kecilnya di updateAnimal.
+                            a.eyeK = 0.35f
+                            a.leanAmt = 0.14f * sin(ev.t * 9f + a.phase)
+                            a.lookUp = 0.3f
+                        }
+                    }
+                }
+            }
             "race" -> {
                 val laneY = fy(ev.lanes[a.id] ?: 0.5f)
                 when {
@@ -1603,10 +1774,13 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
     }
 
     private fun updateAnimal(a: Animal, dt: Float) {
-        if (evCur != null && a.trick != null) {
+        // Event mini: non-peserta bebas persis kek ga ada
+        // event (jalan/trick/graze/cuaca), peserta dikontrol.
+        val controlled = inEvent(a)
+        if (controlled && a.trick != null) {
             a.leanAmt = 0f; a.eyeK = 1f; a.lookUp = 0f
         }
-        if (evCur == null) {
+        if (!controlled) {
             val gust = 0.55f + 0.45f * sin(env.clock * 1.7f + a.phase * 2f)
             a.leanAmt = 0.24f * weatherW("windy") * gust
             a.eyeK = 1f - 0.5f * weatherW("windy") * gust - 0.22f * precipW()
@@ -1617,7 +1791,7 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
         }
         when {
             a.trick != null -> updateTrick(a, dt)
-            evCur != null -> controlAnimal(a, dt)
+            controlled -> controlAnimal(a, dt)
             else -> {
                 a.trickAt -= dt
                 if (a.trickAt <= 0) {
@@ -1634,7 +1808,7 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
         }
 
         val calm = if (reduced) 0.7f else 1f
-        if (a.trick == null && evCur == null && a.state == "walk") {
+        if (a.trick == null && !controlled && a.state == "walk") {
             val dx = a.tx - a.x
             val dyWorld = (a.ty - a.y) / 0.45f
             val dist = hypot(dx, dyWorld)
@@ -1672,7 +1846,7 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
                 a.walkPhase += dt * a.speedNow /
                     max(30f, baseW * depthScale(a.y)) * 7.5f
             }
-        } else if (a.trick == null && evCur == null) {
+        } else if (a.trick == null && !controlled) {
             a.speedNow += (0f - a.speedNow) * min(1f, dt * 5f)
             steerHeading(a, dt, 0.9f)
         }
@@ -1687,7 +1861,7 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
 
         a.grazeAt -= dt
         if (a.grazeAt <= 0) {
-            a.graze = if (evCur == null && (a.state == "idle" || a.state == "sit") &&
+            a.graze = if (!controlled && (a.state == "idle" || a.state == "sit") &&
                 rnd.nextFloat() < 0.7f
             ) 1.6f + rnd.nextFloat() * 1.6f else 0f
             a.grazeAt = 3.5f + rnd.nextFloat() * 6f
@@ -1699,6 +1873,14 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
         if (a.trick == null && a.state == "walk" && a.speedNow > 6f) {
             hop = if (a.id == "alex") abs(sin(a.walkPhase)) * baseW * 0.10f
             else abs(cos(a.walkPhase)) * baseW * 0.016f
+        }
+        // Ketawa becanda: lompat kecil di tempat.
+        val evNow = evCur
+        if (evNow != null && evNow.type == "joke" &&
+            a.id in evNow.laughIds && a.trick == null && !reduced
+        ) {
+            hop = max(hop, abs(sin(elapsed * 6.5f + a.phase)) *
+                baseW * 0.035f)
         }
         a.lift = hop * s * if (reduced) 0.5f else 1f
     }
@@ -2118,7 +2300,79 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
         }
     }
 
+    /**
+     * Bubble chat event mini: rounded rect putih
+     * semi-transparan + titik-titik (ngobrol/sapa/cerita)
+     * atau hati kecil (ketawa becanda), di atas kepala
+     * ngikut skala kedalaman, ekor kecil ke arah pet,
+     * fade in/out per giliran. Sprite pet tingginya
+     * ~0,74*dh dr y; bubble ditaruh di atas itu biar ga
+     * nutup wajah.
+     */
+    private fun paintBubble(c: Canvas, a: Animal, alpha: Float, heart: Boolean) {
+        if (alpha <= 0.01f) return
+        val s = depthScale(a.y) * a.def.sizeK
+        val bw = baseW * s * 0.34f
+        val bh = bw * 0.62f
+        val cx = a.x + baseW * s * 0.30f
+        val bob = if (reduced) 0f else sin(elapsed * 2.6f + a.phase) * 2.5f
+        val bottom = a.y - baseW * s * 0.78f + bob
+        val rect = RectF(cx - bw / 2f, bottom - bh, cx + bw / 2f, bottom)
+        val r = bh * 0.42f
+        paint.style = Paint.Style.FILL
+        paint.shader = null
+        paint.color = rgba(255, 255, 255, 0.88f * alpha)
+        c.drawRoundRect(rect, r, r, paint)
+        // Ekor bubble ke bawah-kiri arah kepala pet.
+        val tail = android.graphics.Path()
+        tail.moveTo(cx - bw * 0.18f, bottom - 1f)
+        tail.lineTo(cx - bw * 0.34f, bottom + bh * 0.34f)
+        tail.lineTo(cx + bw * 0.02f, bottom - 1f)
+        tail.close()
+        c.drawPath(tail, paint)
+        if (heart) {
+            paint.color = rgba(232, 106, 146, alpha)
+            val hr = bh * 0.20f
+            val hy = rect.centerY() - hr * 0.35f
+            c.drawCircle(cx - hr * 0.95f, hy, hr, paint)
+            c.drawCircle(cx + hr * 0.95f, hy, hr, paint)
+            val hp = android.graphics.Path()
+            hp.moveTo(cx - hr * 1.85f, hy + hr * 0.35f)
+            hp.lineTo(cx + hr * 1.85f, hy + hr * 0.35f)
+            hp.lineTo(cx, hy + hr * 2.3f)
+            hp.close()
+            c.drawPath(hp, paint)
+        } else {
+            paint.color = rgba(90, 110, 96, 0.85f * alpha)
+            val dr = bh * 0.11f
+            for (i in -1..1) {
+                // Titik nyala bergantian kek lg ngetik.
+                val lit = ((elapsed * 2.2f).toInt() % 3) == i + 1
+                paint.alpha = ((if (lit) 1f else 0.45f) * alpha * 255)
+                    .roundToInt()
+                c.drawCircle(cx + i * bw * 0.24f, rect.centerY(), dr, paint)
+            }
+        }
+        paint.alpha = 255
+    }
+
     private fun paintEventFront(c: Canvas, ev: Event) {
+        if (ev.type in EventCatalog.MINI) {
+            val segT = ev.t - ev.bubbleStart
+            if (ev.bubbleDur > 0f && segT >= 0f && segT < ev.bubbleDur) {
+                val alpha = envelope(segT, ev.bubbleDur, 0.25f, 0.35f)
+                if (ev.type == "joke") {
+                    for (id in ev.laughIds) {
+                        paintBubble(c, byId(id), alpha, heart = true)
+                    }
+                } else {
+                    ev.speakerId?.let {
+                        paintBubble(c, byId(it), alpha, heart = false)
+                    }
+                }
+            }
+            return
+        }
         if (ev.type != "nap") return
         val t = ev.t
         paint.textAlign = Paint.Align.CENTER
@@ -2500,11 +2754,7 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
     fun eventStatus(): EventStatus = EventStatus(
         evCur?.type, evCur?.let { max(0f, it.dur - it.t) } ?: 0f, evNextIn)
 
-    val eventTypes: List<Pair<String, String>> = listOf(
-        "picnic" to "Piknik Bareng", "parade" to "Parade",
-        "chase" to "Kejar-kejaran", "nap" to "Tidur Bareng",
-        "race" to "Lomba Lari"
-    )
+    val eventTypes: List<Pair<String, String>> = EventCatalog.TYPES
     fun eventDuration(type: String): Float = eventDurs[type] ?: 0f
 
     fun debugSnapshot(): String {
