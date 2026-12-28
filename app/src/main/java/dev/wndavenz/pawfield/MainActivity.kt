@@ -43,8 +43,8 @@ class MainActivity : Activity() {
             prefs.getInt(FpsSetting.PREF_KEY, FpsSetting.DEFAULT)
         )
         val root = FrameLayout(this)
-        // Opt-out Force Dark buat seluruh pohon view (pill kredit,
-        // gear, panel): inversi mode malam sistem/MIUI ngubah
+        // Opt-out Force Dark buat seluruh pohon view (gear, panel
+        // pengaturan + lisensi, dialog): inversi mode malam sistem/MIUI ngubah
         // warna pastel jd gelap + outline sprite jd putih di
         // Mi 9T pemilik. Tema v29 + FieldView jg opt-out.
         if (android.os.Build.VERSION.SDK_INT >= 29) {
@@ -52,22 +52,10 @@ class MainActivity : Activity() {
         }
         root.addView(field, FrameLayout.LayoutParams(-1, -1))
 
-        // Atribusi GPL: kecil melayang di pojok, ketuk buat lisensi penuh.
-        val credits = TextView(this).apply {
-            text = "Hewan dirender mesin asli Pitterpat oleh RephlexZero · GNU GPL v3"
-            textSize = 10.5f
-            setTextColor(Color.argb(210, 70, 98, 78))
-            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-            background = pill(Color.argb(87, 255, 251, 244))
-            setPadding(dp(9), dp(3), dp(9), dp(3))
-            setOnClickListener { showLicense() }
-        }
-        val creditsLp = FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.START)
-        creditsLp.setMargins(dp(10), 0, dp(10), dp(10))
-        root.addView(credits, creditsLp)
-
         // Menu pengaturan: gear kecil pojok kanan atas, panel pastel
-        // buat milih FPS sprite 30/45/60. Tanpa toast.
+        // buat milih FPS sprite 30/45/60 + lisensi/kredit GPL.
+        // Ladang bersih tanpa pill kredit (permintaan pemilik
+        // 2026-12-28). Tanpa toast.
         settingsPanel = buildSettingsPanel(prefs)
         val panelLp = FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.END)
         panelLp.setMargins(dp(10), dp(52), dp(10), 0)
@@ -100,10 +88,10 @@ class MainActivity : Activity() {
             FrameLayout.LayoutParams.WRAP_CONTENT,
             Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
         )
-        dialogLp.setMargins(dp(16), 0, dp(16), dp(52))
+        dialogLp.setMargins(dp(16), 0, dp(16), dp(22))
         root.addView(petDialog, dialogLp)
 
-        // Screen info pet nutupin semua (gear/kredit/dialog)
+        // Screen info pet nutupin semua (gear/dialog)
         // pas kebuka; tombol back-nya sendiri di dlm.
         infoRoot = buildInfoRoot()
         root.addView(infoRoot, FrameLayout.LayoutParams(-1, -1))
@@ -301,6 +289,10 @@ class MainActivity : Activity() {
             visibility = View.GONE
             background = pill(Color.argb(235, 255, 251, 244), dp(18).toFloat())
             setPadding(dp(16), dp(12), dp(16), dp(14))
+            // Panel + entri lisensi ikut opt-out Force Dark.
+            if (android.os.Build.VERSION.SDK_INT >= 29) {
+                isForceDarkAllowed = false
+            }
         }
         panel.addView(TextView(this).apply {
             text = "Pengaturan"
@@ -337,6 +329,28 @@ class MainActivity : Activity() {
             row.addView(button, lp)
         }
         panel.addView(row)
+        // Lisensi/kredit GPL: atribusi Pitterpat pindah dr pill
+        // pojok ladang ke sini (permintaan pemilik 2026-12-28).
+        // Ketuk entri ini buat teks lisensi penuh, sama kek
+        // pill kredit sebelumnya. Atribusi ga boleh ilang.
+        panel.addView(TextView(this).apply {
+            text = "Lisensi"
+            textSize = 12.5f
+            setTextColor(Color.rgb(96, 122, 102))
+            setPadding(0, dp(14), 0, dp(6))
+        })
+        panel.addView(TextView(this).apply {
+            text = "Hewan dirender mesin asli Pitterpat oleh " +
+                "RephlexZero · GNU GPL v3\nKetuk buat liat lisensi penuh ›"
+            textSize = 12.5f
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            setTextColor(Color.rgb(62, 92, 70))
+            background = pill(Color.argb(160, 226, 240, 222), dp(14).toFloat())
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            maxWidth = dp(250)
+            contentDescription = "Lisensi Pitterpat GNU GPL v3"
+            setOnClickListener { showLicense() }
+        })
         refreshFpsButtons()
         return panel
     }
