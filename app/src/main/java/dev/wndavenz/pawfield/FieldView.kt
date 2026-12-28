@@ -71,8 +71,9 @@ internal fun compositeOverlay(bottom: Int, top: Int): Int {
  * Ladang Hewan native: port setia dr Space ladang-hewan (ALL PASS
  * di device). Koordinat kerja = dp (px CSS di Space), canvas
  * diskala density pas gambar. Hewan dirender mesin asli Pitterpat
- * lewat JNI kualitas penuh di fps pilihan pemilik (30/45/60,
- * default 45), adaptif mati. Tanpa toast, tanpa teleport.
+ * lewat JNI di fps pilihan pemilik (30/45/60, default 45),
+ * pace adaptif resep web (fine/sharp ngikutin budget render,
+ * perintah pemilik 2026-12-28). Tanpa toast, tanpa teleport.
  */
 class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
 
@@ -1460,7 +1461,7 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
         a.lift = hop * s * if (reduced) 0.5f else 1f
     }
 
-    // ---------- render sprite 45 fps kualitas penuh ----------
+    // ---------- render sprite: pace adaptif resep web ----------
     private var ppAccum = 1f
     private var elapsed = 0f
 
@@ -1498,7 +1499,7 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
     // snapshot itu dilewati (pose terbaru yg dirender, dt
     // diakumulasi buat spring trick), bkn antri numpuk.
     private class RenderJob(
-        val animal: Animal, val scale: Float, val mode: Int,
+        val animal: Animal, val scale: Float, val fine: Int, val mode: Int,
         val t: Float, val yaw: Float, val sit: Float, val lean: Float,
         val headYaw: Float, val headPitch: Float, val eye: Float,
         val aux: Float, val dt: Float, val tricking: Boolean
@@ -1512,6 +1513,13 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
     // zoom-out blm balik normal, biar ga tiba-tiba lunak.
     private var lastSubject: Animal? = null
 
+    // Pace adaptif ladang + zoom (perintah pemilik 2026-12-28):
+    // mulai kualitas penuh (fine nyala, sharp 1,0), biaya batch
+    // lewat budget FPS -> fine mati dl, trus sharp turun sampe
+    // lantai 0,65, upscale GPU. Subjek zoom skala 320 fine=1
+    // yg ~65ms paling kebantu.
+    private val pace = FieldPace()
+
     private fun ensureRenderHandler(): Handler {
         renderHandler?.let { return it }
         val thread = HandlerThread("pawfield-sprite-render")
@@ -1520,12 +1528,13 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
         return Handler(thread.looper).also { renderHandler = it }
     }
 
-    private fun runRenderJobs(jobs: List<RenderJob>) {
+    private fun runRenderJobs(jobs: List<RenderJob>, fps: Int) {
+        val batchStartNs = System.nanoTime()
         for (job in jobs) {
             val a = job.animal
             a.buffer.clear()
             val packed = Pitterpat.render(
-                a.def.idx, job.scale, 1, job.mode, job.t, job.yaw, job.sit,
+                a.def.idx, job.scale, job.fine, job.mode, job.t, job.yaw, job.sit,
                 job.lean, job.headYaw, job.headPitch, job.eye, job.aux,
                 job.dt, a.buffer
             )
@@ -1558,6 +1567,9 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
             }
             a.drift = if (job.tricking) Pitterpat.drift(a.def.idx) else 0f
         }
+        // Biaya batch penuh buat pace: fine/sharp batch
+        // berikutnya ngikutin budget FPS pilihan.
+        pace.onBatch((System.nanoTime() - batchStartNs) / 1e6f, fps)
         spriteRenderCount++
         renderBusy = false
     }
@@ -1600,19 +1612,28 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
             val zoomK = if (a === subject) max(1f, camZoom) else 1f
             val destWidthPx = baseW * depthScale(a.y) * a.def.sizeK *
                 density * zoomK
-            val petScale = spriteRenderScale(
+            val nominalScale = spriteRenderScale(
                 destWidthPx, min(320f, cap * zoomK)
+            )
+            // Pace: sharp ngali skala nominal, dikuantisasi
+            // langkah 6 biar bitmap ga resize tiap frame;
+            // fine dr pace (mati klo batch lewat budget).
+            val petScale = max(
+                44f,
+                (nominalScale * pace.sharp / 6f).roundToInt() * 6f
             )
             jobs.add(
                 RenderJob(
-                    a, petScale, mode, t + a.phase, atan2(-a.hy, a.hx),
+                    a, petScale, if (pace.fine) 1 else 0,
+                    mode, t + a.phase, atan2(-a.hy, a.hx),
                     a.sitAmt, if (mode == MODE_WALK) 0.06f else a.leanAmt,
                     headYaw, headPitch, eye, aux, stepDt, a.trick != null
                 )
             )
         }
         renderBusy = true
-        ensureRenderHandler().post { runRenderJobs(jobs) }
+        val fps = spriteFps
+        ensureRenderHandler().post { runRenderJobs(jobs, fps) }
     }
 
     // ---------- paint event ----------
@@ -1934,6 +1955,8 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
 
     fun debugSnapshot(): String {
         val head = "fps:$spriteFps renders:$spriteRenderCount " +
+            "pace:${if (pace.fine) "fine" else "coarse"}/" +
+            "${"%.2f".format(pace.sharp)} " +
             "focus:${focused?.id ?: "none"} zoom${"%.2f".format(camZoom)} " +
             "env:${env.season}/${env.weather}@${"%.1f".format(env.hour)}h " +
             "dark${"%.2f".format(envDarkness())} | event:" +

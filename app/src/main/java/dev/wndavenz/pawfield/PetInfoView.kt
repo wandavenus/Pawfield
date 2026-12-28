@@ -29,7 +29,10 @@ import kotlin.random.Random
  * Screen info pet (permintaan pemilik 2026-12-28): sprite gede
  * di tengah layar, diam di tempat ga jalan ke mana-mana.
  * Geser sprite = muter ngikutin arah jari (yaw model), ketuk
- * doang = emote/trick asli upstream hewan itu. Latar pastel
+ * doang = emote/trick asli upstream hewan itu. Sprite tampil
+ * 92% lebar layar (digedein dr 78% atas perintah pemilik);
+ * skala render-nya diatur pace adaptif, bkn ukuran tampil,
+ * jd laju sprite tetep kejaga. Latar pastel
  * nyambung ladang, shadow lembut di bawah sprite, tanpa toast.
  * Laju render ngikutin setting FPS yg sama (30/45/60).
  */
@@ -76,6 +79,11 @@ class PetInfoView(context: Context) : View(context), Choreographer.FrameCallback
     private var pendingDt = 0f
     private var bgBitmap: Bitmap? = null
 
+    // Pace adaptif screen info (resep web Pitterpat): skala
+    // render ngikutin biaya raster terukur, upscale GPU ke
+    // ukuran tampil. Ladang ga ikut adaptif.
+    private val pace = PetInfoPace()
+
     private var running = false
     private var lastNanos = 0L
     private var elapsed = 0f
@@ -98,6 +106,7 @@ class PetInfoView(context: Context) : View(context), Choreographer.FrameCallback
         renderGeneration++
         sprite = null
         pendingDt = 0f
+        pace.reset()
         yaw = (-PI / 2).toFloat()
         yawVelocity = 0f
         trickMode = 0
@@ -266,10 +275,17 @@ class PetInfoView(context: Context) : View(context), Choreographer.FrameCallback
         val pet = info ?: return
         if (width <= 0) return
         val wDp = width / density
-        // Sprite gede: lebar tujuan ~78% layar, render mesin
-        // ~1:1 pixel tujuan (cap mesin 320).
-        val destWidthPx = wDp * 0.78f * density
-        val scale = spriteRenderScale(destWidthPx, 320f)
+        // Sprite gede: lebar tujuan ~78% layar. Render-nya
+        // pace adaptif kek web: mulai skala 240 (canvas
+        // 600x564) fine=0, upscale GPU ke tujuan, skala
+        // turun/naik ngikutin biaya render vs budget FPS.
+        // Skala 320 lama (~1:1) raster-nya ~30ms di Mi 9T,
+        // laju sprite cm 27-31fps.
+        val destWidthPx = wDp * SPRITE_WIDTH_FRACTION * density
+        val nominalScale = spriteRenderScale(destWidthPx, 320f)
+        val maxScale = min(PetInfoPace.MAX_SCALE, nominalScale)
+        val scale = pace.currentScale(maxScale)
+        val fps = fpsProvider()
         blinkAt -= stepDt
         if (blinkAt <= 0) {
             blinkT = 0.13f
@@ -284,9 +300,10 @@ class PetInfoView(context: Context) : View(context), Choreographer.FrameCallback
         val generation = renderGeneration
         renderBusy = true
         ensureRenderHandler().post {
+            val renderStartNs = System.nanoTime()
             buffer.clear()
-            // fine=0: sprite gede skala 320 tanpa supersampling
-            // 2x (raster 800x752 bkn 1600x1504), AA tepi analitik.
+            // fine=0: tanpa supersampling 2x, AA tepi analitik
+            // dr jarak kontur, jd upscale tetep mulus.
             val packed = Pitterpat.render(
                 idx, scale, 0, mode, t, yawSnap,
                 0f, 0f, 0f, 0f, eye, 0f, stepDt, buffer
@@ -313,6 +330,11 @@ class PetInfoView(context: Context) : View(context), Choreographer.FrameCallback
                 sprite = bmp
                 postInvalidate()
             }
+            // Biaya render penuh (raster + copy) buat pace:
+            // skala berikutnya turun klo lewat budget FPS,
+            // naik lg klo longgar, lantai 80% skala awal.
+            val renderMs = (System.nanoTime() - renderStartNs) / 1e6f
+            pace.onRender(renderMs, fps, maxScale)
             renderBusy = false
         }
     }
@@ -338,8 +360,8 @@ class PetInfoView(context: Context) : View(context), Choreographer.FrameCallback
         canvas.save()
         canvas.scale(density, density)
         val cx = w / 2f
-        val groundY = h * 0.66f
-        val spriteW = w * 0.78f
+        val groundY = h * GROUND_FRACTION
+        val spriteW = w * SPRITE_WIDTH_FRACTION
         val spriteH = spriteW * 2.35f / 2.5f
         // Sprite gede di tengah, kaki di groundY.
         sprite?.let { bmp ->
@@ -369,8 +391,8 @@ class PetInfoView(context: Context) : View(context), Choreographer.FrameCallback
         paint.shader = null
 
         val cx = w / 2f
-        val groundY = h * 0.66f
-        val spriteW = w * 0.78f
+        val groundY = h * GROUND_FRACTION
+        val spriteW = w * SPRITE_WIDTH_FRACTION
         val spriteH = spriteW * 2.35f / 2.5f
 
         // Halo cahaya lembut di belakang sprite.
@@ -435,7 +457,15 @@ class PetInfoView(context: Context) : View(context), Choreographer.FrameCallback
         paint.alpha = 255
     }
 
+    companion object {
+        /** Lebar tampil sprite: 92% lebar layar. */
+        const val SPRITE_WIDTH_FRACTION = 0.92f
+        /** Garis tanah sprite/shadow, di antara back + panel. */
+        const val GROUND_FRACTION = 0.63f
+    }
+
     /** Buat verifikasi: yaw + mode skrng. */
     fun debugState(): String =
-        "pet:${info?.id} yaw${"%.2f".format(yaw)} mode:$trickMode"
+        "pet:${info?.id} yaw${"%.2f".format(yaw)} mode:$trickMode " +
+            "paceScale:${pace.scale.toInt()}"
 }
