@@ -1009,8 +1009,11 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
         // Dim cuaca + tint waktu digabung satu rect (hasil sama,
         // satu pass full-screen lbh sedikit tiap frame).
         val dimColor = if (dim > 0.005f) rgba(90, 110, 132, dim) else 0
-        val tintColor = if (tint != null && tint[3] > 0.004f)
-            rgba(tint[0].roundToInt(), tint[1].roundToInt(), tint[2].roundToInt(), tint[3])
+        // Kota Berkabut: kabut makan warna jam (Space x0.4).
+        val tintK = if (currentField == "tandus") 0.4f else 1f
+        val tintColor = if (tint != null && tint[3] * tintK > 0.004f)
+            rgba(tint[0].roundToInt(), tint[1].roundToInt(),
+                tint[2].roundToInt(), tint[3] * tintK)
         else 0
         val overlay = compositeOverlay(dimColor, tintColor)
         if (overlay != 0) {
@@ -1168,21 +1171,57 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
             }
         }
         if (currentField == "tandus") {
-            val ash = (70 * particleK).roundToInt()
+            // Lapisan depan Kota Berkabut, port paintFogFront
+            // Space: wash kelabu-hijau, dinding kabut nelen yg
+            // jauh, bank kabut bergeser, abu jatuh (pucat +
+            // gelap, bkn salju), lampu foreground flicker.
+            paint.shader = null; paint.style = Paint.Style.FILL
+            paint.color = rgba(122, 138, 130, 0.10f)
+            c.drawRect(0f, 0f, W, H, paint)
+            paint.shader = LinearGradient(0f, 0f, 0f, H * 0.58f,
+                intArrayOf(rgba(216, 222, 218, 0.44f),
+                    rgba(212, 219, 214, 0.2f), rgba(212, 219, 214, 0f)),
+                floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP)
+            c.drawRect(0f, 0f, W, H * 0.58f, paint)
+            paint.shader = null
+            for (i in 0 until 6) {
+                val hx = hash(i * 8.9f + env.seed)
+                val hy = hash(i * 3.7f + env.seed)
+                val x = ((hx * (W + 560f) + t * (6f + hx * 7f)) % (W + 560f)) - 280f
+                val fr = baseW * (1.6f + hx * 1.8f)
+                drawRadial(c, fogBitmap, x, (0.1f + hy * 0.82f) * H,
+                    fr, fr * 0.26f, (0.13f + hy * 0.08f) / 0.30f)
+            }
+            val ash = (95 * particleK).roundToInt()
             for (i in 0 until ash) {
-                val hx = hash(i * 2.9f + env.seed); val hy = hash(i * 6.3f + env.seed)
-                val y = ((hy * (H + 40f) + t * (16f + hx * 22f)) % (H + 40f)) - 20f
-                val x = hx * W + sin(t * (0.5f + hx) + i * 2.1f) * 30f
-                paint.color = rgba(232, 234, 230, 0.35f + hx * 0.4f)
-                c.drawCircle(x, y, 1.2f + hx * 2.2f, paint)
+                val ax = hash(i * 2.3f + env.seed)
+                val ay = hash(i * 6.7f + env.seed)
+                val yy = ((ay * (H + 40f) + t * (15f + ax * 22f)) % (H + 40f)) - 20f
+                var xx = ax * W + sin(t * (0.5f + ax * 0.7f) + i * 1.9f) * 26f +
+                    (t * 4f) % 40f
+                xx = ((xx % (W + 30f)) + W + 30f) % (W + 30f) - 15f
+                val darkFlake = hash(i * 4.1f + env.seed) < 0.3f
+                paint.color = if (darkFlake)
+                    rgba(76, 84, 80, 0.28f + ax * 0.45f)
+                else rgba(232, 234, 228, 0.28f + ax * 0.45f)
+                c.save(); c.translate(xx, yy)
+                c.rotate(sin(t + i) * 0.8f * 57.2958f)
+                val rx = 1.1f + ax * 1.9f; val ry = 0.8f + ax * 1.2f
+                c.drawOval(RectF(-rx, -ry, rx, ry), paint)
+                c.restore()
             }
-            // kabut bergeser di depan hewan
-            for (i in 0 until 5) {
-                val hx = hash(i * 11.7f + env.seed); val hy = hash(i * 4.3f + env.seed)
-                val x = ((hx * (W + 520f) + t * (11f + hx * 9f)) % (W + 520f)) - 260f
-                val fr = baseW * (1.5f + hx * 1.5f)
-                drawRadial(c, fogBitmap, x, (0.15f + hy * 0.8f) * H, fr, fr * 0.26f, 0.85f)
-            }
+            // lampu foreground flicker: stabil, dropout singkat
+            // beberapa kali semenit, buzzing di tepi
+            val step = (t * 9f).toInt()
+            val flick = if (hash(step * 1.37f) < 0.1f) 0.25f
+                else 0.82f + 0.18f * sin(t * 47f) * hash(step * 2.11f)
+            paint.shader = RadialGradient(W * 0.135f, H * 0.345f,
+                baseW * 1.05f,
+                intArrayOf(rgba(248, 204, 128, 0.2f * flick),
+                    rgba(248, 204, 128, 0f)),
+                null, Shader.TileMode.CLAMP)
+            c.drawCircle(W * 0.135f, H * 0.345f, baseW * 1.05f, paint)
+            paint.shader = null; paint.alpha = 255
         }
         val bAlpha = butterflyAlpha()
         if (bAlpha > 0.03f) {
@@ -1231,6 +1270,7 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
     // ---------- event sosial random ----------
     private class Event(val type: String, val dur: Float) {
         var t = 0f
+        var seed = 0f
         var angles = mutableMapOf<String, Float>()
         var turn = 0
         var nextTrickAt = 10f
@@ -1262,6 +1302,7 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
 
     private fun startEvent(type: String) {
         val ev = Event(type, eventDurs[type] ?: 20f)
+        ev.seed = rnd.nextFloat() * 100f
         when (type) {
             "picnic" -> {
                 animals.shuffled(rnd).forEachIndexed { i, a ->
@@ -1921,51 +1962,96 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
         val t = ev.t
         if (ev.type == "picnic") {
             // Karpet persegi panjang penuh makanan, TANPA
-            // keranjang, muncul/hilang glitch ~0,9 dtk.
+            // keranjang. Muncul/hilang glitch port persis
+            // Space: strobe 24 langkah/dtk bursty, slice robek
+            // tinggi variabel + band dropout, ghost RGB split
+            // siluet utuh, noise 5 warna, satu scan tear.
+            // Hewan digambar sesudahnya, ga ikut glitch.
+            // Reduced motion: fade polos 1,6 dtk.
             val pcx = fx(0.5f); val pcy = fy(0.52f)
-            val prx = min(W * 0.34f, baseW * 1.02f)
+            val prx = min(W * 0.3f, baseW * 0.92f)
             val glitch = if (reduced) 0f else Physics.glitchAmount(t, ev.dur)
-            val fade = envelope(t, ev.dur, 0.25f, 0.3f)
+            val alpha = envelope(t, ev.dur,
+                if (reduced) 1.6f else 0.22f,
+                if (reduced) 1.6f else 0.3f)
             val spread = picnicBitmap(prx)
-            val dest = RectF(pcx - prx, pcy - prx * 0.62f, pcx + prx, pcy + prx * 0.62f)
-            if (glitch <= 0.01f) {
-                spritePaint.alpha = (fade * 255).roundToInt()
+            val dest = RectF(pcx - prx, pcy - prx * 0.62f,
+                pcx + prx, pcy + prx * 0.62f)
+            val rw = dest.width(); val rh = dest.height()
+            if (glitch < 0.02f) {
+                spritePaint.alpha = (alpha * 255).roundToInt()
                 c.drawBitmap(spread, null, dest, spritePaint)
                 spritePaint.alpha = 255
             } else {
-                // Potongan horizontal robek + RGB split + kedip
-                // + noise, cm karpetnya, hewan ga ikut glitch.
-                val flicker = 0.55f + 0.45f * abs(sin(t * 47f))
-                val slices = 9
-                for (i in 0 until slices) {
-                    val srcTop = spread.height * i / slices
-                    val srcBot = spread.height * (i + 1) / slices
-                    val off = (hash(i * 7.3f + (t * 18f).toInt()) - 0.5f) *
-                        prx * 0.22f * glitch
-                    val dst = RectF(dest.left + off,
-                        dest.top + dest.height() * i / slices,
-                        dest.right + off,
-                        dest.top + dest.height() * (i + 1) / slices)
-                    val src = android.graphics.Rect(0, srcTop, spread.width, srcBot)
-                    for ((tint, dx) in listOf(
-                        Color.rgb(255, 60, 80) to -3.5f * glitch,
-                        Color.rgb(60, 220, 255) to 3.5f * glitch)) {
-                        spritePaint.colorFilter = PorterDuffColorFilter(tint, PorterDuff.Mode.SRC_IN)
-                        spritePaint.alpha = (fade * flicker * 120 * glitch).roundToInt()
-                        c.drawBitmap(spread, src,
-                            RectF(dst.left + dx, dst.top, dst.right + dx, dst.bottom),
+                val step = (t * 24f).toInt()
+                val k = glitch * (0.4f + 0.6f * hash(ev.seed * 1.3f + step * 1.71f))
+                val flick = 1f - 0.4f * k * hash(ev.seed * 2.9f + step * 2.33f)
+                val jx = (hash(ev.seed + step * 3.17f) - 0.5f) * 7f * k
+                // RGB split: siluet merah + cyan ditarik pisah
+                val split = 2f + 8f * k
+                spritePaint.alpha = (alpha * 0.3f * k * 255).roundToInt()
+                for ((tint, dx) in listOf(
+                    Color.rgb(255, 42, 77) to jx - split,
+                    Color.rgb(34, 211, 238) to jx + split)) {
+                    spritePaint.colorFilter =
+                        PorterDuffColorFilter(tint, PorterDuff.Mode.SRC_IN)
+                    c.drawBitmap(spread, null,
+                        RectF(dest.left + dx, dest.top,
+                            dest.right + dx, dest.bottom), spritePaint)
+                }
+                spritePaint.colorFilter = null
+                // slice horizontal robek, bbrp band dropout,
+                // sesekali satu band robek jauh lbh parah
+                var sy = 0f; var band = 0
+                while (sy < rh) {
+                    val bh = min(rh - sy, 3f +
+                        hash(ev.seed + step * 7.1f + band * 13.7f) * rh * 0.1f)
+                    val r1 = hash(ev.seed * 4.1f + step * 5.3f + band * 9.4f)
+                    if (r1 > 0.16f * k) {
+                        val dx = jx + (hash(ev.seed * 6.7f + step * 4.9f +
+                            band * 3.3f) - 0.5f) * (6f + 30f * k) *
+                            if (r1 > 0.86f) 2.4f else 1f
+                        spritePaint.alpha = (alpha * flick *
+                            (0.8f + 0.2f * hash(band * 7.7f + step)) * 255)
+                            .roundToInt()
+                        val srcTop = (sy / rh * spread.height).roundToInt()
+                        val srcBot = ((sy + bh) / rh * spread.height)
+                            .roundToInt().coerceAtLeast(srcTop + 1)
+                        c.drawBitmap(spread,
+                            android.graphics.Rect(0, srcTop, spread.width, srcBot),
+                            RectF(dest.left + dx, dest.top + sy,
+                                dest.right + dx, dest.top + sy + bh),
                             spritePaint)
                     }
-                    spritePaint.colorFilter = null
-                    spritePaint.alpha = (fade * flicker * 255).roundToInt()
-                    c.drawBitmap(spread, src, dst, spritePaint)
+                    sy += bh; band++
                 }
                 spritePaint.alpha = 255
-                for (i in 0 until 40) {
-                    paint.color = rgba(255, 255, 255,
-                        glitch * 0.5f * hash(i * 3.1f + (t * 24f).toInt()))
-                    c.drawRect(dest.left + hash(i * 9.7f + (t * 24f).toInt()) * dest.width(),
-                        dest.top + hash(i * 5.3f) * dest.height(), 3f, 1.6f, paint)
+                // noise flecks di seluruh karpet
+                val cols = intArrayOf(Color.WHITE, Color.rgb(43, 43, 43),
+                    Color.rgb(255, 42, 77), Color.rgb(34, 211, 238),
+                    Color.rgb(246, 196, 83))
+                val flecks = (52f * k).roundToInt()
+                paint.style = Paint.Style.FILL
+                for (i in 0 until flecks) {
+                    val n1 = hash(ev.seed * 9.3f + step * 11.1f + i * 3.71f)
+                    val n2 = hash(ev.seed * 5.7f + step * 6.3f + i * 7.13f)
+                    val n3 = hash(ev.seed * 3.9f + step * 8.9f + i * 5.37f)
+                    paint.color = cols[(n3 * cols.size).toInt()
+                        .coerceIn(0, cols.size - 1)]
+                    paint.alpha = (alpha * 0.55f * k * (0.3f + n3) * 255)
+                        .roundToInt()
+                    c.drawRect(dest.left + n1 * rw, dest.top + n2 * rh,
+                        dest.left + n1 * rw + 2f + n2 * 18f * k,
+                        dest.top + n2 * rh + 1f + n1 * 2.5f, paint)
+                }
+                // satu scan tear terang melintang
+                if (hash(ev.seed + step * 1.93f) < 0.55f) {
+                    paint.color = Color.WHITE
+                    paint.alpha = (alpha * 0.35f * k * 255).roundToInt()
+                    val tearY = dest.top +
+                        hash(ev.seed * 7.7f + step * 2.71f) * rh
+                    c.drawRect(dest.left + jx * 2f, tearY,
+                        dest.left + jx * 2f + rw, tearY + 2f, paint)
                 }
                 paint.alpha = 255
             }
@@ -2164,10 +2250,16 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
             currentField == "pantai" -> 0.5f * Physics.beachReflectionStrength(
                 a.y, FieldPaint.shoreY(a.x, W, H), H)
             currentField == "tandus" -> {
+                // Zona genangan Space: elips rx unit, ry 0.3rx,
+                // kekuatan (1.25-d)/1.25 di dlm d<1.25.
+                val unit = min(W, H) * if (W > H) 0.85f else 1f
                 var best = 0f
                 for (pd in FieldPaint.FOG_PUDDLES) {
-                    val d = hypot(a.x - pd[0] * W, (a.y - pd[1] * H) / 0.45f)
-                    best = max(best, (1f - d / (W * 0.16f)).coerceIn(0f, 1f))
+                    val rx = pd[2] * unit
+                    val dx = (a.x - pd[0] * W) / rx
+                    val dy = (a.y - pd[1] * H) / (rx * 0.3f)
+                    val d = hypot(dx, dy)
+                    if (d < 1.25f) best = max(best, (1.25f - d) / 1.25f)
                 }
                 0.45f * best
             }

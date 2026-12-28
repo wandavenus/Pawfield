@@ -103,7 +103,18 @@ class FieldFeaturesTest {
     @Test fun glitchOnlyAtPicnicEdges() {
         assertEquals(1f, Physics.glitchAmount(0f, 34f), 0.001f)
         assertEquals(0f, Physics.glitchAmount(17f, 34f), 0.001f)
-        assertTrue(Physics.glitchAmount(33.7f, 34f) > 0.5f)
+        assertEquals(0.444f, Physics.glitchAmount(33.7f, 34f), 0.001f)
         assertEquals(0f, Physics.glitchAmount(1f, 0f), 0.001f)
+    }
+
+    @Test fun glitchCurveMatchesSpace() {
+        // Masuk 0,95 dtk kuadrat: separuh jalan sisa 0,25.
+        assertEquals(0.25f, Physics.glitchAmount(0.475f, 34f), 0.001f)
+        assertEquals(0f, Physics.glitchAmount(0.95f, 34f), 0.001f)
+        // Keluar 0,9 dtk kuadrat: 0,45 dtk sblm akhir sisa 0,25.
+        assertEquals(0.25f, Physics.glitchAmount(33.55f, 34f), 0.001f)
+        assertEquals(1f, Physics.glitchAmount(34f, 34f), 0.001f)
+        // Di bawah ambang stabil 0,02 sblm jendela habis.
+        assertTrue(Physics.glitchAmount(0.83f, 34f) < 0.02f)
     }
 }

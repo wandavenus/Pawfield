@@ -221,16 +221,14 @@ object Physics {
         return t * t * (3f - 2f * t)
     }
 
-    /** Glitch picnic: kuat di awal/akhir ~0,9 dtk, 0 di tengah. */
+    /** Glitch picnic kurva Space: masuk 0,95 dtk, keluar
+     *  0,9 dtk, kuadrat (max(gIn^2, gOut^2)) jd sputter
+     *  melemah halus, bkn linear yg motong mendadak. */
     fun glitchAmount(t: Float, dur: Float): Float {
         if (dur <= 0f) return 0f
-        val edge = 0.9f
-        val k = when {
-            t < edge -> 1f - t / edge
-            t > dur - edge -> 1f - (dur - t) / edge
-            else -> 0f
-        }
-        return k.coerceIn(0f, 1f)
+        val gIn = max(0f, 1f - t / 0.95f)
+        val gOut = max(0f, 1f - (dur - t) / 0.9f)
+        return max(gIn * gIn, gOut * gOut).coerceIn(0f, 1f)
     }
 
     fun clamp(v: Float, lo: Float, hi: Float) = max(lo, min(hi, v))

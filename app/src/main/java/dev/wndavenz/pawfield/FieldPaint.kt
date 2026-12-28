@@ -32,7 +32,7 @@ object FieldPaint {
     class Prop(
         val baseY: Float, val bitmap: Bitmap,
         val x: Float, val y: Float, val w: Float, val h: Float,
-        val colliders: List<Collider>
+        val colliders: List<Collider>, val fogWash: Boolean = true
     )
 
     private class Rng(seedIn: Long) {
@@ -391,276 +391,622 @@ object FieldPaint {
     }
 
     // ---------- Kota Berkabut ----------
+    // Port persis paintBarren Space Ladang Hewan: angka, posisi,
+    // palet, dan urutan gambar sama. unit = min(w,h) (landscape
+    // 0.85x), jalan trapesium roadHalf 0.085w -> 0.34w, lampu
+    // 4 baris fy 0.09/0.2/0.36/0.58 s=unit*(0.1+fy*0.34) tiang
+    // setinggi s, kepala kecil + halo gede. Objek tegak sprite
+    // sendiri di-y-sort bareng hewan + collider di kaki; bayangan
+    // tanah tetep di backdrop. Dinding kabut + vignette dicuci
+    // balik ke sprite prop (source-atop) biar yg jauh ikut
+    // tenggelam, lampu foreground di depan kabut (fogWash off).
     private fun paintFogTown(c: Canvas, w: Float, h: Float, rnd: Rng,
                              props: MutableList<Prop>?, density: Float) {
-        gradient(c, w, h, intArrayOf(hex("#aeb6ac"), hex("#8d978e"), hex("#6e7a70"), hex("#525e55")),
-            floatArrayOf(0f, 0.35f, 0.75f, 1f))
+        val unit = min(w, h) * if (w > h) 0.85f else 1f
         val cx = w / 2f
-        fun roadHalf(y: Float) = w * (0.07f + 0.24f * (y / h))
-        // siluet gedung/menara air nyaris hilang
-        paint.color = rgba(70, 82, 88, 0.35f)
-        var bx = -10f
-        while (bx < w) {
-            val bw = 26f + rnd.next() * 44f; val bh = h * (0.08f + rnd.next() * 0.16f)
-            c.drawRect(bx, h * 0.2f - bh, bx + bw, h * 0.2f, paint)
-            bx += bw + 6f + rnd.next() * 18f
+        fun roadHalf(y: Float) =
+            w * 0.085f + (w * 0.34f - w * 0.085f) * (y / h).coerceIn(0f, 1f)
+        fun shade(x: Float, y: Float, s: Float, alpha: Float) {
+            paint.style = Paint.Style.FILL; paint.shader = null
+            paint.color = rgba(30, 38, 36, alpha)
+            ellipse(c, x, y, s, s * 0.28f)
         }
-        // parkiran kosong berulang dua sisi
-        paint.style = Paint.Style.STROKE; paint.strokeWidth = 2f
-        for (side in intArrayOf(-1, 1)) {
-            var yy = h * 0.3f
-            while (yy < h * 0.98f) {
-                val rh = roadHalf(yy)
-                val x0 = cx + side * (rh + w * 0.03f)
-                val x1 = cx + side * (rh + w * 0.2f)
-                paint.color = rgba(235, 238, 230, 0.28f)
-                c.drawLine(x0, yy, x1, yy + h * 0.012f, paint)
-                c.drawLine(x1, yy + h * 0.012f, x1, yy + h * 0.07f, paint)
-                yy += h * 0.085f
+        val made = mutableListOf<Prop>()
+        fun prop(baseY: Float, x0: Float, y0: Float, x1: Float, y1: Float,
+                 colliders: List<Collider>, fogWash: Boolean = true,
+                 draw: (Canvas) -> Unit) {
+            if (props == null) { draw(c); return }
+            val before = props.size
+            makeProp(props, baseY, x0, y0, x1, y1, colliders, density,
+                draw, null, fogWash)
+            if (props.size > before) made.add(props.last())
+        }
+        fun linGrad(y0: Float, y1: Float, colors: IntArray, stops: FloatArray) {
+            paint.shader = LinearGradient(0f, y0, 0f, y1, colors, stops,
+                Shader.TileMode.CLAMP)
+            paint.style = Paint.Style.FILL
+        }
+        fun radGrad(x: Float, y: Float, r: Float, colors: IntArray,
+                    stops: FloatArray? = null) {
+            paint.shader = RadialGradient(x, y, max(r, 0.01f), colors, stops,
+                Shader.TileMode.CLAMP)
+            paint.style = Paint.Style.FILL
+        }
+        fun rotEllipse(g: Canvas, x: Float, y: Float, rx: Float, ry: Float,
+                       rotDeg: Float) {
+            g.save(); g.translate(x, y); g.rotate(rotDeg)
+            ellipse(g, 0f, 0f, rx, ry); g.restore()
+        }
+        paint.strokeCap = Paint.Cap.ROUND; paint.strokeJoin = Paint.Join.ROUND
+
+        // beton dingin: pucat berkabut jauh, kelabu-hijau muram dekat
+        linGrad(0f, h, intArrayOf(hex("#c9cfc9"), hex("#a7aea6"),
+            hex("#7e887f"), hex("#57625a")), floatArrayOf(0f, 0.35f, 0.75f, 1f))
+        c.drawRect(0f, 0f, w, h, paint); paint.shader = null
+        // noda lembap + karat merembes
+        val patchColors = arrayOf(
+            intArrayOf(88, 102, 96), intArrayOf(140, 110, 88),
+            intArrayOf(70, 80, 78), intArrayOf(196, 200, 192))
+        repeat(120) {
+            val py = rnd.next().pow(1.2f) * h; val t = py / h
+            val px = rnd.next() * w
+            val rx = (26f + rnd.next() * 90f) * (0.35f + t)
+            val col = patchColors[rnd.pick(4)]
+            softPatch(c, px, py, rx, rx * (0.16f + 0.1f * t),
+                Color.rgb(col[0], col[1], col[2]), 0.06f + 0.1f * t)
+        }
+        // sambungan slab beton: grid liminal konvergen ke kabut
+        paint.style = Paint.Style.STROKE
+        paint.color = rgba(52, 62, 58, 0.28f)
+        for (fy in floatArrayOf(0.07f, 0.14f, 0.23f, 0.34f, 0.47f, 0.62f, 0.79f, 0.95f)) {
+            paint.strokeWidth = 0.8f + fy * 1.6f
+            c.drawLine(0f, h * fy, w, h * fy, paint)
+        }
+        paint.strokeWidth = 1.1f
+        for (vi in -4..4) {
+            if (vi == 0) continue
+            c.drawLine(cx + vi * w * 0.062f, 0f, cx + vi * w * 0.21f, h, paint)
+        }
+        // grit + debu abu ngendap
+        paint.style = Paint.Style.FILL
+        val flecks = (w * h / 380f).toInt().coerceIn(0, 4000)
+        repeat(flecks) {
+            val fy = rnd.next().pow(1.15f) * h; val ft = fy / h
+            val fr = (0.8f + rnd.next() * 1.6f) * (0.5f + ft)
+            paint.color = if (rnd.next() < 0.55f)
+                rgba(226, 230, 224, 0.05f + 0.08f * ft)
+            else rgba(44, 54, 50, 0.05f + 0.08f * ft)
+            rotEllipse(c, rnd.next() * w, fy, fr, fr * 0.45f,
+                (rnd.next() * 0.8f - 0.4f) * 57.2958f)
+        }
+        // petak parkir pudar dua sisi, kosong berulang
+        paint.style = Paint.Style.STROKE
+        paint.color = rgba(232, 234, 226, 0.30f)
+        for (fy in floatArrayOf(0.40f, 0.52f, 0.66f, 0.82f)) {
+            val yy = h * fy; val rh = roadHalf(yy)
+            paint.strokeWidth = 1f + fy * 2.2f
+            for (side in intArrayOf(-1, 1)) {
+                val xIn = cx + side * (rh + w * 0.035f)
+                val xOut = cx + side * (rh + w * 0.20f)
+                c.drawLine(xIn, yy, xOut, yy + h * 0.012f, paint)
+                c.drawLine(xOut, yy + h * 0.012f,
+                    xOut + side * w * 0.012f, yy + h * (0.05f + fy * 0.05f), paint)
             }
         }
         paint.style = Paint.Style.FILL
-        // jalan aspal trapesium ditelan kabut
+        // jalan aspal trapesium lenyap ke kabut
         val road = Path()
         road.moveTo(cx - roadHalf(0f), 0f); road.lineTo(cx + roadHalf(0f), 0f)
-        road.lineTo(cx + roadHalf(h), h); road.lineTo(cx - roadHalf(h), h); road.close()
-        c.save(); c.clipPath(road)
-        gradient(c, w, h, intArrayOf(hex("#8b938c"), hex("#6d766e"), hex("#454f49")),
+        road.lineTo(cx + roadHalf(h), h); road.lineTo(cx - roadHalf(h), h)
+        road.close()
+        linGrad(0f, h, intArrayOf(hex("#8b938c"), hex("#6d766e"), hex("#454f49")),
             floatArrayOf(0f, 0.4f, 1f))
-        repeat(90) { // retakan + tambalan
-            paint.color = rgba(40, 48, 44, 0.18f + rnd.next() * 0.2f)
-            ellipse(c, cx + (rnd.next() - 0.5f) * roadHalf(h) * 1.6f,
-                rnd.next() * h, 4f + rnd.next() * 22f, 2f + rnd.next() * 6f)
+        c.drawPath(road, paint); paint.shader = null
+        // garis tepi aus menirus ngikutin jalan
+        paint.color = rgba(230, 232, 224, 0.42f)
+        for (side in intArrayOf(-1, 1)) {
+            val p = Path()
+            p.moveTo(cx + side * (roadHalf(0f) - w * 0.006f), 0f)
+            p.lineTo(cx + side * roadHalf(0f), 0f)
+            p.lineTo(cx + side * roadHalf(h), h)
+            p.lineTo(cx + side * (roadHalf(h) - w * 0.018f), h)
+            p.close(); c.drawPath(p, paint)
         }
-        // garis tengah putus-putus aus
-        var my = h * 0.06f
-        while (my < h) {
-            val segH = h * 0.035f * (0.4f + my / h)
-            paint.color = rgba(240, 232, 190, 0.5f)
-            val mw = 2f + 5f * (my / h)
-            c.drawRect(cx - mw / 2f, my, cx + mw / 2f, my + segH, paint)
-            my += segH * 2.2f
+        // marka tengah putus-putus mengecil ke kabut, cat pudar
+        for (di in 0 until 9) {
+            val dt = (di / 9f).pow(1.55f)
+            val dy = h * (0.015f + dt * 0.97f)
+            val dLen = h * (0.012f + dt * 0.075f)
+            val dWid = w * (0.004f + dt * 0.016f)
+            paint.color = rgba(198, 172, 102, 0.28f + dt * 0.3f)
+            val p = Path()
+            p.moveTo(cx - dWid * 0.32f, dy); p.lineTo(cx + dWid * 0.32f, dy)
+            p.lineTo(cx + dWid * 0.5f, dy + dLen)
+            p.lineTo(cx - dWid * 0.5f, dy + dLen)
+            p.close(); c.drawPath(p, paint)
         }
-        c.restore()
-        // genangan mantulin lampu
-        val puddles = listOf(
-            floatArrayOf(0.3f, 0.62f), floatArrayOf(0.68f, 0.78f),
-            floatArrayOf(0.45f, 0.42f), floatArrayOf(0.2f, 0.88f))
-        for (p in puddles) {
-            val px = p[0] * w; val py = p[1] * h; val rx = w * 0.09f * (0.5f + py / h)
-            paint.color = rgba(150, 175, 190, 0.5f)
-            ellipse(c, px, py, rx, rx * 0.3f)
-            paint.color = rgba(255, 226, 160, 0.4f)
-            ellipse(c, px, py, rx * 0.35f, rx * 0.12f)
+        // retakan merayap di aspal
+        paint.style = Paint.Style.STROKE
+        repeat(16) {
+            val ky = rnd.next().pow(1.05f) * h; val kt = ky / h
+            var px = rnd.next() * w; var py = ky
+            var ang = rnd.next() * PI.toFloat() * 2f
+            val len = (18f + 60f * kt) * (0.6f + rnd.next() * 0.8f)
+            paint.color = rgba(34, 42, 40, 0.22f + 0.3f * kt)
+            paint.strokeWidth = 0.8f + 1.5f * kt
+            val p = Path(); p.moveTo(px, py)
+            val steps = 4 + rnd.pick(3)
+            repeat(steps) {
+                ang += (rnd.next() - 0.5f) * 0.9f
+                px += cos(ang) * len / steps
+                py += sin(ang) * len / steps * 0.45f
+                p.lineTo(px, py)
+            }
+            c.drawPath(p, paint)
         }
-        // dinding kabut di tepi jauh
-        softPatch(c, cx, h * 0.02f, w * 0.85f, h * 0.22f, hex("#e8edea"), 0.85f)
-        softPatch(c, cx, h * 0.1f, w * 0.75f, h * 0.16f, hex("#dde5e1"), 0.6f)
+        paint.style = Paint.Style.FILL
+        // lubang jalan gelap lembap
+        repeat(4) {
+            val phy = h * (0.3f + rnd.next() * 0.68f); val pht = phy / h
+            val phx = cx + (rnd.next() - 0.5f) * roadHalf(phy) * 1.5f
+            val phr = (5f + 15f * pht) * (0.6f + rnd.next() * 0.7f)
+            paint.color = rgba(38, 46, 44, 0.38f)
+            ellipse(c, phx, phy, phr, phr * 0.36f)
+            paint.style = Paint.Style.STROKE; paint.strokeWidth = 1.2f
+            paint.color = rgba(210, 216, 208, 0.22f)
+            c.drawArc(RectF(phx - phr, phy - phr * 0.36f, phx + phr,
+                phy + phr * 0.36f), 189f, 144f, false, paint)
+            paint.style = Paint.Style.FILL
+        }
+        // genangan nampung langit kelabu + pantulan lampu
+        fun puddle(x: Float, y: Float, rx: Float) {
+            val ry = rx * 0.3f
+            radGrad(x - rx * 0.3f, y - ry * 0.5f, rx,
+                intArrayOf(hex("#aebbb6"), hex("#77857f"), hex("#55635c")),
+                floatArrayOf(0f, 0.55f, 1f))
+            ellipse(c, x, y, rx, ry); paint.shader = null
+            paint.color = rgba(244, 248, 244, 0.4f)
+            rotEllipse(c, x - rx * 0.4f, y - ry * 0.4f, rx * 0.24f, ry * 0.2f, -14.3f)
+            paint.style = Paint.Style.STROKE
+            paint.color = rgba(240, 186, 110, 0.4f)
+            paint.strokeWidth = max(1.6f, rx * 0.07f)
+            val p = Path()
+            p.moveTo(x + rx * 0.34f, y - ry * 0.75f)
+            p.quadTo(x + rx * 0.26f, y, x + rx * 0.38f, y + ry * 0.8f)
+            c.drawPath(p, paint)
+            paint.style = Paint.Style.FILL
+        }
+        puddle(cx + roadHalf(h * 0.74f) * 0.42f, h * 0.74f, unit * 0.15f)
+        puddle(w * 0.15f, h * 0.66f, unit * 0.1f)
+        puddle(cx - roadHalf(h * 0.46f) * 0.4f, h * 0.46f, unit * 0.075f)
+        // siluet jauh nyaris ga ada: gedung rendah, menara air, menara lonceng
+        paint.color = rgba(88, 102, 98, 0.7f)
+        c.drawRect(w * 0.02f, h * 0.045f, w * 0.19f, h * 0.175f, paint)
+        c.drawRect(w * 0.22f, h * 0.075f, w * 0.33f, h * 0.175f, paint)
+        c.drawRect(w * 0.68f, h * 0.06f, w * 0.83f, h * 0.175f, paint)
+        c.drawRect(w * 0.86f, h * 0.09f, w * 0.98f, h * 0.175f, paint)
+        paint.color = rgba(52, 64, 62, 0.4f)
+        repeat(26) {
+            val wx = w * (0.03f + rnd.next() * 0.94f)
+            val wy = h * (0.055f + rnd.next() * 0.1f)
+            c.drawRect(wx, wy, wx + max(2f, w * 0.012f),
+                wy + max(2.5f, h * 0.014f), paint)
+        }
+        paint.color = rgba(96, 110, 106, 0.55f)
+        val wtx = w * 0.6f; val wty = h * 0.028f
+        ellipse(c, wtx, wty, w * 0.045f, h * 0.02f)
+        c.drawRect(wtx - w * 0.045f, wty, wtx + w * 0.045f, wty + h * 0.026f, paint)
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = max(1.4f, w * 0.005f)
+        for (off in floatArrayOf(-0.036f, -0.012f, 0.012f, 0.036f))
+            c.drawLine(wtx + w * off, wty + h * 0.05f,
+                wtx + w * off * 1.5f, h * 0.175f, paint)
+        paint.style = Paint.Style.FILL
+        paint.color = rgba(96, 110, 106, 0.5f)
+        val steeple = Path()
+        steeple.moveTo(w * 0.375f, h * 0.175f)
+        steeple.lineTo(w * 0.395f, h * 0.03f)
+        steeple.lineTo(w * 0.415f, h * 0.175f)
+        steeple.close(); c.drawPath(steeple, paint)
 
-        if (props == null) {
-            // preview: objek digambar langsung tanpa sprite/collider
-            drawFogProps(c, w, h, null, density)
-        } else {
-            drawFogProps(c, w, h, props, density)
+        // pohon gundul kelabu-hitam di belakang garis pagar
+        fun branch(g: Canvas, x: Float, y: Float, ang: Float, len: Float,
+                   width: Float, depth: Int) {
+            val ex = x + cos(ang) * len; val ey = y + sin(ang) * len
+            paint.style = Paint.Style.STROKE
+            paint.color = rgba(48, 56, 54, 0.85f); paint.strokeWidth = width
+            val p = Path(); p.moveTo(x, y)
+            p.quadTo(x + cos(ang + 0.22f) * len * 0.5f,
+                y + sin(ang + 0.22f) * len * 0.5f, ex, ey)
+            g.drawPath(p, paint)
+            if (depth == 0) return
+            val kids = if (depth > 2) 2 else if (rnd.next() < 0.65f) 2 else 1
+            for (i in 0 until kids)
+                branch(g, ex, ey,
+                    ang + (if (i == 0) -1f else 1f) * (0.3f + rnd.next() * 0.45f),
+                    len * (0.62f + rnd.next() * 0.2f),
+                    max(0.7f, width * 0.66f), depth - 1)
         }
+        prop(h * 0.3f, w * 0.08f - unit * 0.24f, h * 0.3f - unit * 0.42f,
+            w * 0.08f + unit * 0.24f, h * 0.3f + 6f,
+            listOf(Collider(w * 0.08f, h * 0.3f, unit * 0.028f + 3f))) { g ->
+            branch(g, w * 0.08f, h * 0.3f, -PI.toFloat() / 2f + 0.14f,
+                unit * 0.13f, unit * 0.016f, 4)
+        }
+        prop(h * 0.27f, w * 0.94f - unit * 0.24f, h * 0.27f - unit * 0.42f,
+            w * 0.94f + unit * 0.24f, h * 0.27f + 6f,
+            listOf(Collider(w * 0.94f, h * 0.27f, unit * 0.028f + 3f))) { g ->
+            branch(g, w * 0.94f, h * 0.27f, -PI.toFloat() / 2f - 0.18f,
+                unit * 0.11f, unit * 0.014f, 4)
+        }
+
+        // pagar rantai melintang tanah jauh, celah gerbang di jalan;
+        // dinding dgn satu gerbang: dua collider segmen
+        val fenceY = h * 0.315f; val fenceH = unit * 0.085f
+        val gapL = cx - roadHalf(fenceY) - w * 0.02f
+        val gapR = cx + roadHalf(fenceY) + w * 0.02f
+        prop(fenceY, 0f, fenceY - fenceH - unit * 0.055f, w, fenceY + unit * 0.015f,
+            listOf(Collider(0f, fenceY, 3f, gapL, fenceY, true),
+                Collider(gapR, fenceY, 3f, w, fenceY, true))) { g ->
+            for (seg in arrayOf(floatArrayOf(0f, gapL), floatArrayOf(gapR, w))) {
+                g.save()
+                g.clipRect(seg[0], fenceY - fenceH, seg[1], fenceY)
+                paint.style = Paint.Style.STROKE; paint.strokeWidth = 0.8f
+                paint.color = rgba(120, 132, 128, 0.4f)
+                val step = max(7f, unit * 0.018f)
+                var dx = seg[0] - fenceH
+                while (dx < seg[1] + fenceH) {
+                    g.drawLine(dx, fenceY, dx + fenceH, fenceY - fenceH, paint)
+                    g.drawLine(dx, fenceY - fenceH, dx + fenceH, fenceY, paint)
+                    dx += step
+                }
+                g.restore()
+                paint.color = rgba(84, 96, 92, 0.75f)
+                paint.strokeWidth = max(1.4f, unit * 0.005f)
+                g.drawLine(seg[0], fenceY - fenceH, seg[1],
+                    fenceY - fenceH + h * 0.004f, paint)
+                val posts = max(2, ((seg[1] - seg[0]) / (w * 0.14f)).toInt())
+                for (pi in 0..posts) {
+                    val px = seg[0] + (seg[1] - seg[0]) * pi / posts
+                    val tilt = if (px > w * 0.78f && px < w * 0.86f) 0.16f
+                        else (rnd.next() - 0.5f) * 0.03f
+                    g.save(); g.translate(px, fenceY); g.rotate(tilt * 57.2958f)
+                    paint.style = Paint.Style.FILL; paint.color = hex("#5c6862")
+                    g.drawRect(-unit * 0.004f, -fenceH * 1.06f,
+                        unit * 0.004f, 0f, paint)
+                    g.restore()
+                    paint.color = rgba(214, 218, 210, 0.35f)
+                    ellipse(g, px, fenceY + 2f, unit * 0.03f, unit * 0.008f)
+                }
+            }
+            // gagak di rel pagar, satu-satunya penghuni
+            val crx = w * 0.2f; val cry = fenceY - fenceH
+            paint.style = Paint.Style.FILL; paint.color = hex("#2e3433")
+            rotEllipse(g, crx, cry - unit * 0.016f, unit * 0.02f,
+                unit * 0.014f, -20f)
+            g.drawCircle(crx + unit * 0.016f, cry - unit * 0.03f,
+                unit * 0.011f, paint)
+            val beak = Path()
+            beak.moveTo(crx + unit * 0.025f, cry - unit * 0.032f)
+            beak.lineTo(crx + unit * 0.04f, cry - unit * 0.027f)
+            beak.lineTo(crx + unit * 0.024f, cry - unit * 0.024f)
+            beak.close(); g.drawPath(beak, paint)
+            paint.style = Paint.Style.STROKE; paint.strokeWidth = unit * 0.006f
+            g.drawLine(crx - unit * 0.016f, cry - unit * 0.01f,
+                crx - unit * 0.038f, cry + unit * 0.004f, paint)
+            paint.style = Paint.Style.FILL
+        }
+
+        // lampu jalan berulang dua sisi, nyala siang bolong; yg jauh
+        // kebanyakan halo, pasangan terdekat jelas dr kabut
+        fun lamp(g: Canvas, x: Float, y: Float, s: Float, side: Int) {
+            shade(x, y + s * 0.02f, s * 0.16f, 0.22f)
+            paint.style = Paint.Style.STROKE
+            paint.color = hex("#454f4b")
+            paint.strokeWidth = max(1.6f, s * 0.035f)
+            val p = Path(); p.moveTo(x, y); p.lineTo(x, y - s)
+            p.quadTo(x, y - s * 1.06f, x - side * s * 0.34f, y - s * 1.07f)
+            g.drawPath(p, paint)
+            val hx = x - side * s * 0.38f; val hy = y - s * 1.07f
+            radGrad(hx, hy, s * 0.62f, intArrayOf(
+                rgba(246, 196, 116, 0.62f), rgba(240, 190, 112, 0.22f),
+                rgba(240, 190, 112, 0f)), floatArrayOf(0f, 0.35f, 1f))
+            g.drawCircle(hx, hy, s * 0.62f, paint); paint.shader = null
+            paint.color = hex("#39423e")
+            val fixture = Path()
+            fixture.moveTo(hx - s * 0.09f, hy - s * 0.015f)
+            fixture.lineTo(hx + s * 0.09f, hy - s * 0.015f)
+            fixture.lineTo(hx + s * 0.06f, hy + s * 0.035f)
+            fixture.lineTo(hx - s * 0.06f, hy + s * 0.035f)
+            fixture.close(); g.drawPath(fixture, paint)
+            paint.color = hex("#ffe3ae")
+            ellipse(g, hx, hy + s * 0.032f, s * 0.045f, s * 0.02f)
+        }
+        for (fy in floatArrayOf(0.09f, 0.2f, 0.36f, 0.58f)) {
+            val yy = h * fy
+            val s = unit * (0.1f + fy * 0.34f)
+            for (side in intArrayOf(-1, 1)) {
+                val lx = cx + side * (roadHalf(yy) + w * 0.04f)
+                val hx = lx - side * s * 0.38f
+                prop(yy, min(lx, hx) - s * 0.66f, yy - s * 1.74f,
+                    max(lx, hx) + s * 0.66f, yy + 6f,
+                    listOf(Collider(lx, yy, max(6f, s * 0.11f)))) { g ->
+                    lamp(g, lx, yy, s, side)
+                }
+            }
+        }
+
+        // ayunan kosong lot kanan: dua dudukan, satu miring
+        val swingX = w * 0.84f; val swingY = h * 0.6f
+        val swingW = min(w * 0.23f, unit * 0.44f); val swingH = swingW * 0.52f
+        prop(swingY, swingX - swingW * 0.62f, swingY - swingH - 6f,
+            swingX + swingW * 0.62f, swingY + 6f,
+            listOf(Collider(swingX, swingY, swingW * 0.5f))) { g ->
+            shade(swingX, swingY + swingH * 0.06f, swingW * 0.55f, 0.2f)
+            paint.style = Paint.Style.STROKE
+            paint.color = hex("#4c5651")
+            paint.strokeWidth = max(2f, swingW * 0.035f)
+            for (end in floatArrayOf(-0.5f, 0.5f)) {
+                val p = Path()
+                p.moveTo(swingX + end * swingW - swingW * 0.09f, swingY)
+                p.lineTo(swingX + end * swingW, swingY - swingH)
+                p.lineTo(swingX + end * swingW + swingW * 0.09f, swingY)
+                g.drawPath(p, paint)
+            }
+            g.drawLine(swingX - swingW * 0.54f, swingY - swingH,
+                swingX + swingW * 0.54f, swingY - swingH, paint)
+            for ((idx, off) in floatArrayOf(-0.24f, 0.24f).withIndex()) {
+                val topX = swingX + off * swingW
+                val seatY = swingY - swingH * if (idx == 0) 0.34f else 0.42f
+                val sway = if (idx == 0) swingW * 0.015f else -swingW * 0.07f
+                paint.color = rgba(70, 80, 76, 0.85f)
+                paint.strokeWidth = max(1.2f, swingW * 0.016f)
+                for (co in floatArrayOf(-0.07f, 0.07f))
+                    g.drawLine(topX + co * swingW, swingY - swingH,
+                        topX + co * swingW + sway, seatY, paint)
+                g.save(); g.translate(topX + sway, seatY)
+                g.rotate(if (idx == 0) 1.15f else -7.45f)
+                paint.style = Paint.Style.FILL
+                paint.color = hex(if (idx == 0) "#6d5a4c" else "#5d6a64")
+                g.drawRect(-swingW * 0.1f, 0f, swingW * 0.1f,
+                    max(2.5f, swingW * 0.035f), paint)
+                g.restore()
+                paint.style = Paint.Style.STROKE
+            }
+            paint.style = Paint.Style.FILL
+            paint.color = rgba(146, 96, 66, 0.4f)
+            for (end in floatArrayOf(-0.5f, 0.5f))
+                ellipse(g, swingX + end * swingW, swingY - swingH * 0.94f,
+                    swingW * 0.02f, swingH * 0.09f)
+        }
+
+        // satu kursi plastik putih, sendirian, ngadep jalan
+        val chairX = w * 0.145f; val chairY = h * 0.545f
+        val chairS = unit * 0.075f
+        prop(chairY + chairS * 0.72f, chairX - chairS * 0.85f,
+            chairY - chairS * 1.55f, chairX + chairS * 0.85f,
+            chairY + chairS * 0.85f,
+            listOf(Collider(chairX, chairY + chairS * 0.55f, chairS * 0.66f))) { g ->
+            shade(chairX, chairY + chairS * 0.12f, chairS * 0.85f, 0.22f)
+            g.save(); g.translate(chairX, chairY); g.rotate(-2.3f)
+            paint.style = Paint.Style.FILL; paint.color = hex("#d8dcd4")
+            val back = Path()
+            back.moveTo(-chairS * 0.52f, -chairS * 0.28f)
+            back.lineTo(-chairS * 0.46f, -chairS * 1.25f)
+            back.quadTo(0f, -chairS * 1.42f, chairS * 0.46f, -chairS * 1.25f)
+            back.lineTo(chairS * 0.52f, -chairS * 0.28f)
+            back.close(); g.drawPath(back, paint)
+            paint.color = rgba(96, 108, 102, 0.55f)
+            for (off in floatArrayOf(-0.95f, -0.72f, -0.49f))
+                g.drawRect(-chairS * 0.34f, chairS * off,
+                    chairS * 0.34f, chairS * off + chairS * 0.09f, paint)
+            paint.color = hex("#cfd4cb")
+            val seat = Path()
+            seat.moveTo(-chairS * 0.55f, -chairS * 0.28f)
+            seat.lineTo(chairS * 0.55f, -chairS * 0.28f)
+            seat.lineTo(chairS * 0.66f, chairS * 0.08f)
+            seat.lineTo(-chairS * 0.66f, chairS * 0.08f)
+            seat.close(); g.drawPath(seat, paint)
+            paint.style = Paint.Style.STROKE
+            paint.color = hex("#b9beb4")
+            paint.strokeWidth = max(1.6f, chairS * 0.13f)
+            for (off in floatArrayOf(-0.5f, 0.5f))
+                g.drawLine(off * chairS, chairS * 0.02f,
+                    off * chairS * 1.14f, chairS * 0.72f, paint)
+            paint.style = Paint.Style.FILL
+            g.restore()
+        }
+
+        // papan tanda kosong berkarat di kiri dekat, ga bilang apa-apa
+        val signX = w * 0.135f; val signY = h * 0.9f; val signS = unit * 0.3f
+        prop(signY, signX - signS * 0.48f, signY - signS * 1.28f,
+            signX + signS * 0.48f, signY + 6f,
+            listOf(Collider(signX, signY, max(7f, signS * 0.1f)))) { g ->
+            shade(signX, signY + signS * 0.03f, signS * 0.3f, 0.24f)
+            paint.style = Paint.Style.FILL; paint.color = hex("#525c57")
+            g.drawRect(signX - signS * 0.022f, signY - signS,
+                signX + signS * 0.022f, signY, paint)
+            g.save(); g.translate(signX, signY - signS * 0.92f); g.rotate(-4f)
+            val swd = signS * 0.78f; val sht = signS * 0.34f
+            paint.color = hex("#9aa39a")
+            g.drawRect(-swd / 2f, -sht / 2f, swd / 2f, sht / 2f, paint)
+            paint.style = Paint.Style.STROKE
+            paint.color = rgba(70, 80, 76, 0.6f)
+            paint.strokeWidth = max(1.2f, signS * 0.012f)
+            g.drawRect(-swd / 2f, -sht / 2f, swd / 2f, sht / 2f, paint)
+            paint.style = Paint.Style.FILL
+            repeat(7) {
+                val rx = -swd * 0.4f + rnd.next() * swd * 0.8f
+                paint.color = rgba(150, 98, 66, 0.25f + rnd.next() * 0.3f)
+                g.drawRect(rx, -sht * 0.42f, rx + signS * 0.014f,
+                    -sht * 0.42f + sht * (0.4f + rnd.next() * 0.55f), paint)
+            }
+            paint.color = rgba(84, 94, 90, 0.35f)
+            g.drawRect(-swd * 0.36f, -sht * 0.16f, swd * 0.36f,
+                -sht * 0.16f + sht * 0.1f, paint)
+            g.drawRect(-swd * 0.28f, sht * 0.08f, swd * 0.28f,
+                sht * 0.08f + sht * 0.1f, paint)
+            g.restore()
+        }
+
+        // cone lalu lintas: satu jaga kekosongan, satu tumbang
+        fun cone(g: Canvas, x: Float, y: Float, s: Float, fallen: Boolean) {
+            shade(x, y + s * 0.08f, s * 0.55f, 0.2f)
+            g.save(); g.translate(x, y)
+            if (fallen) g.rotate(77.3f)
+            paint.style = Paint.Style.FILL; paint.color = hex("#a86a4e")
+            val body = Path()
+            body.moveTo(-s * 0.34f, 0f); body.lineTo(-s * 0.09f, -s * 0.95f)
+            body.lineTo(s * 0.09f, -s * 0.95f); body.lineTo(s * 0.34f, 0f)
+            body.close(); g.drawPath(body, paint)
+            paint.color = rgba(226, 228, 220, 0.75f)
+            val band = Path()
+            band.moveTo(-s * 0.2f, -s * 0.52f); band.lineTo(s * 0.2f, -s * 0.52f)
+            band.lineTo(s * 0.26f, -s * 0.3f); band.lineTo(-s * 0.26f, -s * 0.3f)
+            band.close(); g.drawPath(band, paint)
+            paint.color = hex("#8f5a42")
+            g.drawRect(-s * 0.46f, -s * 0.06f, s * 0.46f, s * 0.03f, paint)
+            g.restore()
+        }
+        val coneX = cx + roadHalf(h * 0.82f) * 0.72f; val coneY = h * 0.82f
+        val coneS = unit * 0.085f
+        prop(coneY, coneX - coneS * 0.58f, coneY - coneS * 1.08f,
+            coneX + coneS * 0.58f, coneY + coneS * 0.14f,
+            listOf(Collider(coneX, coneY, coneS * 0.45f))) { g ->
+            cone(g, coneX, coneY, coneS, false)
+        }
+        val downX = w * 0.2f; val downY = h * 0.74f; val downS = unit * 0.07f
+        prop(downY + downS * 0.35f, downX - downS * 0.62f, downY - downS * 0.72f,
+            downX + downS * 1.08f, downY + downS * 0.62f,
+            listOf(Collider(downX + downS * 0.25f, downY + downS * 0.08f,
+                downS * 0.58f))) { g ->
+            cone(g, downX, downY, downS, true)
+        }
+
+        // rumput liar maksa lewat sambungan, kelabu-hijau jarang
+        paint.style = Paint.Style.STROKE
+        val tufts = (w * h / 9000f).toInt().coerceIn(0, 800)
+        repeat(tufts) {
+            val ty = rnd.next().pow(1.1f) * h; val tt = ty / h
+            val tx = rnd.next() * w
+            repeat(3 + rnd.pick(3)) {
+                val blen = (4f + 13f * tt) * (0.5f + rnd.next() * 0.8f)
+                val lean = (rnd.next() - 0.5f) * blen * 1.2f
+                paint.color = rgba(104, 122, 104,
+                    min(0.55f, (0.2f + 0.34f * tt) * (0.7f + rnd.next() * 0.6f)))
+                paint.strokeWidth = (0.9f + 1.1f * tt) * (0.7f + rnd.next() * 0.6f)
+                val bx = tx + (rnd.next() - 0.5f) * 5f
+                val p = Path(); p.moveTo(bx, ty)
+                p.quadTo(bx + lean * 0.2f, ty - blen * 0.6f,
+                    bx + lean, ty - blen * (0.55f + rnd.next() * 0.45f))
+                c.drawPath(p, paint)
+            }
+        }
+        paint.style = Paint.Style.FILL
+
+        // dinding kabut: separuh jauh dunia berhenti begitu aja
+        val fogColors = intArrayOf(
+            rgba(216, 222, 218, 0.9f), rgba(212, 219, 214, 0.78f),
+            rgba(208, 216, 210, 0.52f), rgba(204, 212, 206, 0.24f),
+            rgba(200, 208, 202, 0.08f), rgba(200, 208, 202, 0.02f))
+        val fogStops = floatArrayOf(0f, 0.16f, 0.34f, 0.55f, 0.8f, 1f)
+        linGrad(0f, h, fogColors, fogStops)
+        c.drawRect(0f, 0f, w, h, paint); paint.shader = null
+        // bank kabut rendah nggenang di antara lampu
+        repeat(14) {
+            val my = rnd.next().pow(1.5f) * h * 0.92f
+            val mx = rnd.next() * w
+            val mr = (80f + rnd.next() * 180f) * (0.5f + my / h)
+            softPatch(c, mx, my, mr, mr * 0.13f, Color.rgb(224, 230, 225),
+                0.2f - 0.12f * (my / h))
+        }
+        // satu lampu foreground kepotong tepi frame, terlalu dekat;
+        // flicker-nya di lapisan depan FieldView (0.135w, 0.345h)
+        prop(h * 1.02f, 0f, h * 0.335f - unit * 0.32f,
+            w * 0.135f + unit * 0.32f, h * 1.02f,
+            listOf(Collider(w * 0.035f, h * 0.99f, max(8f, unit * 0.024f))),
+            fogWash = false) { g ->
+            val lx = w * 0.035f
+            paint.style = Paint.Style.STROKE
+            paint.color = rgba(52, 60, 57, 0.92f)
+            paint.strokeWidth = max(5f, unit * 0.02f)
+            val p = Path()
+            p.moveTo(lx, h * 1.02f); p.lineTo(lx, h * 0.36f)
+            p.quadTo(lx, h * 0.335f, w * 0.125f, h * 0.34f)
+            g.drawPath(p, paint)
+            radGrad(w * 0.135f, h * 0.345f, unit * 0.3f, intArrayOf(
+                rgba(248, 202, 124, 0.55f), rgba(242, 194, 116, 0.2f),
+                rgba(242, 194, 116, 0f)), floatArrayOf(0f, 0.4f, 1f))
+            g.drawCircle(w * 0.135f, h * 0.345f, unit * 0.3f, paint)
+            paint.shader = null
+            paint.style = Paint.Style.FILL; paint.color = hex("#333b38")
+            val fixture = Path()
+            fixture.moveTo(w * 0.1f, h * 0.338f)
+            fixture.lineTo(w * 0.17f, h * 0.338f)
+            fixture.lineTo(w * 0.158f, h * 0.356f)
+            fixture.lineTo(w * 0.112f, h * 0.356f)
+            fixture.close(); g.drawPath(fixture, paint)
+            paint.color = hex("#ffe9bb")
+            ellipse(g, w * 0.135f, h * 0.357f, w * 0.02f, h * 0.006f)
+        }
+        // vignette: tepi kota jatuh ke muram
+        radGrad(w / 2f, h / 2f, max(w, h) * 0.8f, intArrayOf(
+            rgba(34, 44, 42, 0f), rgba(34, 44, 42, 0f),
+            rgba(34, 44, 42, 0.36f)),
+            floatArrayOf(0f, min(w, h) * 0.5f / max(w, h), 1f))
+        c.drawRect(0f, 0f, w, h, paint); paint.shader = null
+
+        // sprite prop lepas dr dinding kabut + vignette di atas, jd
+        // atmosfer yg sama dicuci balik ke pikselnya doang
+        // (source-atop); lampu foreground cm kena vignette
+        if (props != null) {
+            val wash = Paint()
+            wash.xfermode = android.graphics.PorterDuffXfermode(
+                android.graphics.PorterDuff.Mode.SRC_ATOP)
+            for (p in made) {
+                val g = Canvas(p.bitmap)
+                g.scale(density, density); g.translate(-p.x, -p.y)
+                if (p.fogWash) {
+                    wash.shader = LinearGradient(0f, 0f, 0f, h,
+                        fogColors, fogStops, Shader.TileMode.CLAMP)
+                    g.drawRect(p.x, p.y, p.x + p.w, p.y + p.h, wash)
+                }
+                wash.shader = RadialGradient(w / 2f, h / 2f, max(w, h) * 0.8f,
+                    intArrayOf(rgba(34, 44, 42, 0f), rgba(34, 44, 42, 0f),
+                        rgba(34, 44, 42, 0.36f)),
+                    floatArrayOf(0f, min(w, h) * 0.5f / max(w, h), 1f),
+                    Shader.TileMode.CLAMP)
+                g.drawRect(p.x, p.y, p.x + p.w, p.y + p.h, wash)
+                p.bitmap.prepareToDraw()
+            }
+        }
+        paint.alpha = 255; paint.shader = null; paint.style = Paint.Style.FILL
     }
 
     private fun makeProp(props: MutableList<Prop>?, baseY: Float,
                          x0: Float, y0: Float, x1: Float, y1: Float,
                          colliders: List<Collider>, density: Float,
-                         draw: (Canvas) -> Unit, direct: Canvas?) {
+                         draw: (Canvas) -> Unit, direct: Canvas?,
+                         fogWash: Boolean = true) {
         if (props == null) { direct?.let(draw); return }
         val pw = max(2, ((x1 - x0) * density).toInt())
         val ph = max(2, ((y1 - y0) * density).toInt())
         val bmp = Bitmap.createBitmap(pw, ph, Bitmap.Config.ARGB_8888)
         val pc = Canvas(bmp)
         pc.scale(density, density); pc.translate(-x0, -y0)
+        paint.strokeCap = Paint.Cap.ROUND; paint.strokeJoin = Paint.Join.ROUND
         draw(pc)
-        props.add(Prop(baseY, bmp, x0, y0, x1 - x0, y1 - y0, colliders))
+        props.add(Prop(baseY, bmp, x0, y0, x1 - x0, y1 - y0, colliders, fogWash))
     }
 
-    private fun drawFogProps(c: Canvas, w: Float, h: Float,
-                             props: MutableList<Prop>?, density: Float) {
-        val unit = min(w, h * 0.55f)
-        // pagar rantai + gerbang di jalan (dua segmen)
-        val fenceY = h * 0.34f; val fenceH = h * 0.055f
-        val gateHalf = w * 0.13f
-        makeProp(props, fenceY, 0f, fenceY - fenceH - 8f, w, fenceY + 6f,
-            listOf(
-                Collider(0f, fenceY, 5f, w / 2f - gateHalf, fenceY, true),
-                Collider(w / 2f + gateHalf, fenceY, 5f, w, fenceY, true)
-            ), density, { pc ->
-                paint.style = Paint.Style.STROKE; paint.strokeWidth = 1.4f
-                paint.color = rgba(120, 132, 136, 0.75f)
-                var x = 0f
-                while (x < w) {
-                    if (x < w / 2f - gateHalf || x > w / 2f + gateHalf) {
-                        pc.drawLine(x, fenceY - fenceH, x + 10f, fenceY, paint)
-                        pc.drawLine(x + 10f, fenceY - fenceH, x, fenceY, paint)
-                    }
-                    x += 10f
-                }
-                paint.color = rgba(90, 100, 104, 0.9f); paint.strokeWidth = 3f
-                pc.drawLine(0f, fenceY - fenceH, w / 2f - gateHalf, fenceY - fenceH, paint)
-                pc.drawLine(w / 2f + gateHalf, fenceY - fenceH, w, fenceY - fenceH, paint)
-                var px = 0f
-                while (px <= w) {
-                    if (px < w / 2f - gateHalf || px > w / 2f + gateHalf)
-                        pc.drawLine(px, fenceY - fenceH - 4f, px, fenceY, paint)
-                    px += w / 9f
-                }
-                // gagak di pagar
-                paint.style = Paint.Style.FILL; paint.color = rgba(38, 42, 48, 0.95f)
-                val crowX = w * 0.78f; val crowY = fenceY - fenceH - 6f
-                ellipse(pc, crowX, crowY, 7f, 5f)
-                pc.drawCircle(crowX + 6f, crowY - 4f, 3.6f, paint)
-                val beak = Path()
-                beak.moveTo(crowX + 9f, crowY - 4f); beak.lineTo(crowX + 15f, crowY - 2.5f)
-                beak.lineTo(crowX + 9f, crowY - 1.5f); beak.close(); pc.drawPath(beak, paint)
-                paint.style = Paint.Style.FILL
-            }, c)
-        // tiang lampu berderet nyala siang bolong
-        val lampRows = listOf(
-            floatArrayOf(0.30f, 0.46f), floatArrayOf(0.70f, 0.46f),
-            floatArrayOf(0.16f, 0.68f), floatArrayOf(0.84f, 0.68f),
-            floatArrayOf(0.24f, 0.92f), floatArrayOf(0.76f, 0.92f))
-        for ((lxF, lyF) in lampRows) {
-            val lx = lxF * w; val ly = lyF * h
-            val s = unit * (0.16f + 0.22f * lyF)
-            makeProp(props, ly, lx - s * 0.7f, ly - s * 1.85f, lx + s * 0.7f, ly + 4f,
-                listOf(Collider(lx, ly, s * 0.16f)), density, { pc ->
-                    softPatch(pc, lx, ly - s * 1.62f, s * 0.62f, s * 0.62f,
-                        hex("#ffe9b0"), 0.55f)
-                    paint.style = Paint.Style.STROKE; paint.strokeCap = Paint.Cap.ROUND
-                    paint.color = rgba(52, 60, 62, 0.95f); paint.strokeWidth = s * 0.07f
-                    pc.drawLine(lx, ly, lx, ly - s * 1.6f, paint)
-                    val dir = if (lx < w / 2f) 1f else -1f
-                    pc.drawLine(lx, ly - s * 1.6f, lx + dir * s * 0.42f, ly - s * 1.68f, paint)
-                    paint.style = Paint.Style.FILL
-                    paint.color = hex("#fff2c4")
-                    ellipse(pc, lx + dir * s * 0.46f, ly - s * 1.66f, s * 0.14f, s * 0.1f)
-                    paint.color = rgba(52, 60, 62, 0.9f)
-                    ellipse(pc, lx, ly, s * 0.2f, s * 0.06f)
-                }, c)
-        }
-        // ayunan kosong miring
-        run {
-            val sx = w * 0.18f; val sy = h * 0.82f; val s = unit * 0.3f
-            makeProp(props, sy, sx - s * 0.75f, sy - s * 1.15f, sx + s * 0.75f, sy + 4f,
-                listOf(Collider(sx - s * 0.5f, sy, s * 0.14f),
-                    Collider(sx + s * 0.5f, sy, s * 0.14f)), density, { pc ->
-                    paint.style = Paint.Style.STROKE; paint.strokeCap = Paint.Cap.ROUND
-                    paint.color = rgba(96, 104, 108, 0.95f); paint.strokeWidth = s * 0.06f
-                    pc.drawLine(sx - s * 0.62f, sy, sx - s * 0.45f, sy - s * 1.02f, paint)
-                    pc.drawLine(sx - s * 0.3f, sy, sx - s * 0.45f, sy - s * 1.02f, paint)
-                    pc.drawLine(sx + s * 0.62f, sy, sx + s * 0.45f, sy - s * 1.02f, paint)
-                    pc.drawLine(sx + s * 0.3f, sy, sx + s * 0.45f, sy - s * 1.02f, paint)
-                    pc.drawLine(sx - s * 0.52f, sy - s * 1.02f, sx + s * 0.52f, sy - s * 1.02f, paint)
-                    paint.strokeWidth = s * 0.025f
-                    pc.drawLine(sx - s * 0.18f, sy - s * 1.02f, sx - s * 0.1f, sy - s * 0.42f, paint)
-                    pc.drawLine(sx + s * 0.18f, sy - s * 1.02f, sx + s * 0.26f, sy - s * 0.46f, paint)
-                    paint.style = Paint.Style.FILL; paint.color = rgba(140, 90, 80, 0.95f)
-                    pc.save(); pc.translate(sx + s * 0.08f, sy - s * 0.44f); pc.rotate(-6f)
-                    pc.drawRect(-s * 0.24f, -s * 0.035f, s * 0.24f, s * 0.035f, paint)
-                    pc.restore()
-                }, c)
-        }
-        // kursi plastik sendirian
-        run {
-            val sx = w * 0.82f; val sy = h * 0.86f; val s = unit * 0.16f
-            makeProp(props, sy, sx - s, sy - s * 1.7f, sx + s, sy + 4f,
-                listOf(Collider(sx, sy, s * 0.55f)), density, { pc ->
-                    paint.color = rgba(226, 230, 228, 0.96f)
-                    pc.drawRoundRect(RectF(sx - s * 0.55f, sy - s * 1.55f,
-                        sx + s * 0.55f, sy - s * 0.75f), s * 0.14f, s * 0.14f, paint)
-                    pc.drawRoundRect(RectF(sx - s * 0.62f, sy - s * 0.78f,
-                        sx + s * 0.62f, sy - s * 0.6f), s * 0.08f, s * 0.08f, paint)
-                    paint.style = Paint.Style.STROKE; paint.strokeWidth = s * 0.12f
-                    paint.color = rgba(205, 212, 210, 0.96f)
-                    pc.drawLine(sx - s * 0.48f, sy - s * 0.62f, sx - s * 0.56f, sy, paint)
-                    pc.drawLine(sx + s * 0.48f, sy - s * 0.62f, sx + s * 0.56f, sy, paint)
-                    paint.style = Paint.Style.FILL
-                }, c)
-        }
-        // papan tanda kosong berkarat
-        run {
-            val sx = w * 0.66f; val sy = h * 0.58f; val s = unit * 0.17f
-            makeProp(props, sy, sx - s * 0.65f, sy - s * 1.45f, sx + s * 0.65f, sy + 4f,
-                listOf(Collider(sx, sy, s * 0.18f)), density, { pc ->
-                    paint.style = Paint.Style.STROKE; paint.strokeWidth = s * 0.08f
-                    paint.color = rgba(90, 96, 98, 0.95f)
-                    pc.drawLine(sx, sy, sx, sy - s * 0.8f, paint)
-                    paint.style = Paint.Style.FILL
-                    pc.save(); pc.translate(sx, sy - s * 1.05f); pc.rotate(3f)
-                    paint.color = rgba(196, 200, 194, 0.97f)
-                    pc.drawRoundRect(RectF(-s * 0.58f, -s * 0.36f, s * 0.58f, s * 0.36f),
-                        s * 0.07f, s * 0.07f, paint)
-                    paint.color = rgba(160, 104, 72, 0.55f)
-                    ellipse(pc, -s * 0.3f, s * 0.14f, s * 0.2f, s * 0.1f)
-                    ellipse(pc, s * 0.34f, -s * 0.16f, s * 0.14f, s * 0.08f)
-                    pc.restore()
-                }, c)
-        }
-        // cone lalu lintas x2 (satu tumbang)
-        for ((cxF, cyF, fallen) in listOf(
-            Triple(0.4f, 0.74f, false), Triple(0.58f, 0.95f, true))) {
-            val sx = cxF * w; val sy = cyF * h; val s = unit * 0.11f
-            makeProp(props, sy, sx - s * 0.7f, sy - s * 1.2f, sx + s * 0.9f, sy + 4f,
-                listOf(Collider(sx, sy, s * 0.4f)), density, { pc ->
-                    pc.save(); pc.translate(sx, sy)
-                    if (fallen) pc.rotate(78f)
-                    paint.color = rgba(232, 122, 74, 0.97f)
-                    val p = Path()
-                    p.moveTo(-s * 0.42f, 0f); p.lineTo(0f, -s * 1.05f)
-                    p.lineTo(s * 0.42f, 0f); p.close(); pc.drawPath(p, paint)
-                    paint.color = rgba(250, 248, 240, 0.95f)
-                    pc.drawRect(-s * 0.26f, -s * 0.58f, s * 0.26f, -s * 0.38f, paint)
-                    paint.color = rgba(200, 100, 62, 0.97f)
-                    pc.drawRect(-s * 0.52f, -s * 0.08f, s * 0.52f, 0f, paint)
-                    pc.restore()
-                }, c)
-        }
-        // pohon mati x2
-        for ((txF, tyF) in listOf(0.08f to 0.56f, 0.93f to 0.5f)) {
-            val sx = txF * w; val sy = tyF * h; val s = unit * 0.34f
-            makeProp(props, sy, sx - s * 0.7f, sy - s * 1.6f, sx + s * 0.7f, sy + 4f,
-                listOf(Collider(sx, sy, s * 0.2f)), density, { pc ->
-                    paint.style = Paint.Style.STROKE; paint.strokeCap = Paint.Cap.ROUND
-                    paint.color = rgba(74, 70, 66, 0.95f)
-                    paint.strokeWidth = s * 0.1f
-                    pc.drawLine(sx, sy, sx + s * 0.08f, sy - s * 1.1f, paint)
-                    paint.strokeWidth = s * 0.05f
-                    pc.drawLine(sx + s * 0.05f, sy - s * 0.8f, sx - s * 0.45f, sy - s * 1.25f, paint)
-                    pc.drawLine(sx + s * 0.07f, sy - s * 0.95f, sx + s * 0.5f, sy - s * 1.4f, paint)
-                    pc.drawLine(sx + s * 0.08f, sy - s * 1.1f, sx - s * 0.12f, sy - s * 1.5f, paint)
-                    paint.strokeWidth = s * 0.028f
-                    pc.drawLine(sx - s * 0.45f, sy - s * 1.25f, sx - s * 0.62f, sy - s * 1.45f, paint)
-                    pc.drawLine(sx + s * 0.5f, sy - s * 1.4f, sx + s * 0.66f, sy - s * 1.52f, paint)
-                    paint.style = Paint.Style.FILL
-                }, c)
-        }
-        // lampu foreground gede di tepi kiri bawah
-        run {
-            val sx = w * 0.045f; val sy = h * 1.02f; val s = unit * 0.55f
-            makeProp(props, sy, 0f, sy - s * 1.9f, sx + s * 0.75f, sy,
-                listOf(Collider(sx, h * 0.98f, s * 0.14f)), density, { pc ->
-                    softPatch(pc, sx + s * 0.4f, sy - s * 1.72f, s * 0.55f, s * 0.55f,
-                        hex("#ffe9b0"), 0.5f)
-                    paint.style = Paint.Style.STROKE; paint.strokeCap = Paint.Cap.ROUND
-                    paint.color = rgba(44, 52, 54, 0.97f); paint.strokeWidth = s * 0.06f
-                    pc.drawLine(sx, sy, sx, sy - s * 1.7f, paint)
-                    pc.drawLine(sx, sy - s * 1.7f, sx + s * 0.42f, sy - s * 1.78f, paint)
-                    paint.style = Paint.Style.FILL; paint.color = hex("#fff2c4")
-                    ellipse(pc, sx + s * 0.46f, sy - s * 1.76f, s * 0.13f, s * 0.09f)
-                }, c)
-        }
-        paint.alpha = 255; paint.style = Paint.Style.FILL
-    }
-
-    /** Genangan Kota Berkabut (fraksi layar) buat refleksi. */
+    /** Genangan Kota Berkabut [xFrac, yFrac, rxUnitFrac] buat
+     *  refleksi, geometri sama dgn yg dibakar painter di atas:
+     *  (cx+roadHalf(0.74h)*0.42, 0.74h, 0.15unit),
+     *  (0.15w, 0.66h, 0.1unit), (cx-roadHalf(0.46h)*0.4, 0.46h, 0.075unit). */
     val FOG_PUDDLES = listOf(
-        floatArrayOf(0.3f, 0.62f), floatArrayOf(0.68f, 0.78f),
-        floatArrayOf(0.45f, 0.42f), floatArrayOf(0.2f, 0.88f))
+        floatArrayOf(0.61495f, 0.74f, 0.15f),
+        floatArrayOf(0.15f, 0.66f, 0.1f),
+        floatArrayOf(0.41908f, 0.46f, 0.075f))
 
     // ---------- karpet picnic persegi panjang + makanan ----------
     fun paintPicnicSpread(c: Canvas, cx: Float, cy: Float, rx: Float) {

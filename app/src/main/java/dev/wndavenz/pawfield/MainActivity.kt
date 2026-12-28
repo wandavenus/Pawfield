@@ -36,6 +36,7 @@ class MainActivity : Activity() {
     private lateinit var fieldButton: TextView
     private lateinit var gearButton: TextView
     private var settingsPage: String? = null
+    private var edgeToEdge = EdgeToEdgeSetting.DEFAULT
     private var fieldDialogOpen = false
     private var insetTop = 0
     private var insetBottom = 0
@@ -101,6 +102,11 @@ class MainActivity : Activity() {
         }
         field.onPetTap = { petId -> audio.playPet(petId) }
         prefsRef = prefs
+        edgeToEdge = EdgeToEdgeSetting.resolve(
+            if (prefs.contains(EdgeToEdgeSetting.PREF_KEY))
+                prefs.getBoolean(EdgeToEdgeSetting.PREF_KEY,
+                    EdgeToEdgeSetting.DEFAULT)
+            else null)
         field.setField(FieldCatalog.validateField(
             prefs.getString("field_id", FieldCatalog.DEFAULT_FIELD)))
         field.setWeatherLock(WeatherLock.validate(
@@ -612,7 +618,7 @@ class MainActivity : Activity() {
             content.addView(panelTitle("Pengaturan"))
             val titles = listOf(
                 Triple("umum", "Umum",
-                    "FPS ${field.spriteFps} · musik ${audio.musicVolume}% · sfx ${audio.sfxVolume}%"),
+                    "FPS ${field.spriteFps} · musik ${audio.musicVolume}% · sfx ${audio.sfxVolume}% · edge-to-edge ${if (edgeToEdge) "nyala" else "mati"}"),
                 Triple("efek", "Efek dan Grafis",
                     "${field.fx.onCount} dari ${FxSettings.DEFS.size} nyala"),
                 Triple("cuaca", "Cuaca", field.weatherSummary()),
@@ -705,6 +711,39 @@ class MainActivity : Activity() {
             },
             onRelease = { audio.playSfx(AudioAssets.UI_CLICK) }
         ))
+        content.addView(panelLabel("Tampilan", 14))
+        val edgeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(6), 0, dp(6))
+        }
+        val edgeTexts = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        edgeTexts.addView(TextView(this).apply {
+            text = "Edge-to-edge"; textSize = 13.5f
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            setTextColor(Color.rgb(62, 92, 70))
+        })
+        edgeTexts.addView(TextView(this).apply {
+            text = "Status bar + gesture bar transparan, field " +
+                "sampe belakang bar. Mati: bar sistem normal."
+            textSize = 11.5f
+            setTextColor(Color.rgb(96, 122, 102))
+        })
+        edgeRow.addView(edgeTexts, LinearLayout.LayoutParams(0, -2, 1f))
+        edgeRow.addView(Switch(this).apply {
+            isChecked = edgeToEdge
+            contentDescription = "Edge-to-edge"
+            setOnCheckedChangeListener { _, checked ->
+                edgeToEdge = checked
+                prefs.edit().putBoolean(
+                    EdgeToEdgeSetting.PREF_KEY, checked).apply()
+                audio.playSfx(AudioAssets.UI_CLICK)
+                rootRef?.let { applyEdgeToEdge(it) }
+            }
+        })
+        content.addView(edgeRow)
         content.addView(panelLabel("Lisensi", 14))
         content.addView(TextView(this).apply {
             text = "Hewan dirender mesin asli Pitterpat oleh " +
@@ -1056,54 +1095,31 @@ class MainActivity : Activity() {
     }
 
     /**
-     * Status bar + indikator gesture dimunculin transparan
-     * edge-to-edge (perintah pemilik): field gambar sampe ke
-     * belakang bar, ikon status keliatan di atas field.
-     * Kontrol inset aman lewat WindowInsets: tombol/panel/
-     * dialog digeser sejauh inset, field tetep full.
+     * Status bar + indikator gesture (perintah pemilik):
+     * edge-to-edge nyala = bar transparan, field gambar sampe
+     * ke belakang bar, kontrol inset aman lewat WindowInsets.
+     * Mati = bar sistem normal ga transparan (warna pastel
+     * terang + ikon gelap biar kontras), decor fit window jd
+     * field ga gambar ke belakang bar, inset kontrol nol
+     * krna sistem udh ngasih ruangnya. Pilihan kesimpen,
+     * default nyala. Catatan: Android 15+ maksa edge-to-edge
+     * di targetSdk 36, toggle mati efektif di API <= 34
+     * (Mi 9T pemilik API 30 kena).
      */
     // API bar transparan ini deprecated di Android 15+
     // (compileSdk 36) krna edge-to-edge dipaksa sistem di
     // sana, jd panggilan ini no-op di HP baru. Di API 26-34
-    // (Mi 9T pemilik API 30) justru ini yg bikin status bar
-    // + gesture bar transparan, jd sengaja dipertahanin.
+    // justru ini yg ngatur transparansi bar, jd sengaja
+    // dipertahanin.
     @Suppress("DEPRECATION")
     private fun setupTransparentBars(root: FrameLayout) {
-        if (android.os.Build.VERSION.SDK_INT >= 30) {
-            window.setDecorFitsSystemWindows(false)
-        }
-        window.statusBarColor = Color.TRANSPARENT
-        window.navigationBarColor = Color.TRANSPARENT
-        if (android.os.Build.VERSION.SDK_INT >= 29) {
-            window.isStatusBarContrastEnforced = false
-            window.isNavigationBarContrastEnforced = false
-        }
-        // Ikon status gelap: field kebanyakan terang pastel
-        // (rumput/bunga/pantai/salju/danau). Kota Berkabut +
-        // malam field gelap, ikon gelap kurang kontras di
-        // sana; trade-off dipilih mayoritas field terang,
-        // bar tetep transparan tanpa scrim.
-        if (android.os.Build.VERSION.SDK_INT >= 30) {
-            window.insetsController?.setSystemBarsAppearance(
-                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
-                    WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
-                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
-                    WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
-            )
-        } else {
-            // API 26-29: insetsController/getInsets(Type) blm
-            // ada (crash launch, audit 1.16). Jalur lama:
-            // layout fullscreen + ikon bar terang via flag.
-            @Suppress("DEPRECATION")
-            window.decorView.systemUiVisibility =
-                View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
-                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
-                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
-                    View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or
-                    View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
-        }
         root.setOnApplyWindowInsetsListener { _, insets ->
-            if (android.os.Build.VERSION.SDK_INT >= 30) {
+            if (!edgeToEdge) {
+                // Decor fit window: sistem udh motong ruang bar,
+                // kontrol ga perlu digeser lg.
+                insetTop = 0; insetBottom = 0
+                insetLeft = 0; insetRight = 0
+            } else if (android.os.Build.VERSION.SDK_INT >= 30) {
                 val bars = insets.getInsets(
                     WindowInsets.Type.statusBars() or
                         WindowInsets.Type.navigationBars() or
@@ -1123,6 +1139,50 @@ class MainActivity : Activity() {
             }
             applyControlInsets()
             insets
+        }
+        applyEdgeToEdge(root)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun applyEdgeToEdge(root: FrameLayout) {
+        val on = edgeToEdge
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            window.setDecorFitsSystemWindows(!on)
+        }
+        // Mati: bar pastel terang sama windowBackground, ikon
+        // gelap tetep kontras di dua mode.
+        window.statusBarColor =
+            if (on) Color.TRANSPARENT else Color.rgb(185, 232, 178)
+        window.navigationBarColor =
+            if (on) Color.TRANSPARENT else Color.rgb(185, 232, 178)
+        if (android.os.Build.VERSION.SDK_INT >= 29) {
+            window.isStatusBarContrastEnforced = !on
+            window.isNavigationBarContrastEnforced = !on
+        }
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            window.insetsController?.setSystemBarsAppearance(
+                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                    WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
+                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                    WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+            )
+        } else {
+            // API 26-29: insetsController/getInsets(Type) blm
+            // ada (crash launch, audit 1.16). Jalur lama via
+            // flag; layout fullscreen cm pas edge-to-edge nyala.
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility =
+                View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or
+                    View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR or
+                    if (on) View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                        View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                        View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                    else 0
+        }
+        if (!on) {
+            insetTop = 0; insetBottom = 0
+            insetLeft = 0; insetRight = 0
+            applyControlInsets()
         }
         root.requestApplyInsets()
     }
