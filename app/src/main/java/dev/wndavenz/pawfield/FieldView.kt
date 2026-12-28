@@ -10,6 +10,8 @@ import android.graphics.Path
 import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
+import android.os.Handler
+import android.os.HandlerThread
 import android.provider.Settings
 import android.view.Choreographer
 import android.view.MotionEvent
@@ -376,13 +378,19 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
         var leanAmt = 0f; var eyeK = 1f; var lookUp = 0f
         var trick: Trick? = null
         var lastMove = -1
-        var drift = 0f
+        @Volatile var drift = 0f
         var trickAt = 7f + i * 6f + rnd.nextFloat() * 10f
         var shakeIn = 4f + rnd.nextFloat() * 14f
         val phase = i * 1.7f
         var blinkAt = 1f + rnd.nextFloat() * 3f
         var blinkT = 0f
-        var sprite: Bitmap? = null
+        // Sprite dirender di thread latar (lihat updatePets):
+        // bitmap yg lg tampil dipublish lewat referensi volatile,
+        // render berikutnya nulis slot triple-buffer lain biar
+        // HWUI ga baca bitmap yg lg dimutasi.
+        @Volatile var sprite: Bitmap? = null
+        val spriteSlots = arrayOfNulls<Bitmap>(3)
+        var spriteSlot = 0
         val buffer: ByteBuffer =
             ByteBuffer.allocateDirect(900 * 900 * 4).order(ByteOrder.nativeOrder())
 
@@ -1476,17 +1484,100 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
         }
 
     /** Jumlah render sprite beneran jalan, buat verifikasi laju. */
-    var spriteRenderCount: Long = 0
+    @Volatile var spriteRenderCount: Long = 0
         private set
+
+    // Render sprite mesin (SDF + supersampling 2x) itu kerja CPU
+    // berat: di Mi 9T 5 hewan skala normal aja median frame 53ms,
+    // pas zoom fokus semua hewan ikut skala gede jd 77ms median /
+    // 150ms p90 (gfxinfo 2026-12-28, Slow UI thread, GPU cm
+    // 6-8ms). Dulu render jalan di UI thread di dlm doFrame, jd
+    // kamera ikut patah-patah. Skrng snapshot pose dihitung di UI
+    // thread, raster-nya di thread latar; UI cm gambar bitmap
+    // terakhir yg jadi. Klo render blm kelar pas jadwal berikutnya,
+    // snapshot itu dilewati (pose terbaru yg dirender, dt
+    // diakumulasi buat spring trick), bkn antri numpuk.
+    private class RenderJob(
+        val animal: Animal, val scale: Float, val mode: Int,
+        val t: Float, val yaw: Float, val sit: Float, val lean: Float,
+        val headYaw: Float, val headPitch: Float, val eye: Float,
+        val aux: Float, val dt: Float, val tricking: Boolean
+    )
+
+    private var renderThread: HandlerThread? = null
+    private var renderHandler: Handler? = null
+    @Volatile private var renderBusy = false
+    private var pendingDt = 0f
+    // Subjek zoom terakhir: tetep render skala zoom selama
+    // zoom-out blm balik normal, biar ga tiba-tiba lunak.
+    private var lastSubject: Animal? = null
+
+    private fun ensureRenderHandler(): Handler {
+        renderHandler?.let { return it }
+        val thread = HandlerThread("pawfield-sprite-render")
+        thread.start()
+        renderThread = thread
+        return Handler(thread.looper).also { renderHandler = it }
+    }
+
+    private fun runRenderJobs(jobs: List<RenderJob>) {
+        for (job in jobs) {
+            val a = job.animal
+            a.buffer.clear()
+            val packed = Pitterpat.render(
+                a.def.idx, job.scale, job.mode, job.t, job.yaw, job.sit,
+                job.lean, job.headYaw, job.headPitch, job.eye, job.aux,
+                job.dt, a.buffer
+            )
+            if (packed != 0) {
+                val w = packed shr 16
+                val h = packed and 0xFFFF
+                a.spriteSlot = (a.spriteSlot + 1) % a.spriteSlots.size
+                var bmp = a.spriteSlots[a.spriteSlot]
+                if (bmp == null || bmp.width != w || bmp.height != h) {
+                    // Reconfigure pake ulang alokasi lama klo cukup:
+                    // selama zoom ukuran bitmap berubah berkali-kali,
+                    // alokasi baru tiap langkah = churn GC.
+                    bmp = if (bmp != null && bmp.isMutable &&
+                        bmp.allocationByteCount >= w * h * 4
+                    ) {
+                        bmp.reconfigure(w, h, Bitmap.Config.ARGB_8888)
+                        bmp
+                    } else {
+                        Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                    }
+                    a.spriteSlots[a.spriteSlot] = bmp
+                }
+                a.buffer.position(0)
+                bmp.copyPixelsFromBuffer(a.buffer)
+                // Bitmap dimutasi tiap render: kasih tau HWUI biar
+                // texture-nya di-upload ulang sebelum digambar, ga
+                // nyajiin edge basi/pucat dr frame sebelumnya.
+                bmp.prepareToDraw()
+                a.sprite = bmp
+            }
+            a.drift = if (job.tricking) Pitterpat.drift(a.def.idx) else 0f
+        }
+        spriteRenderCount++
+        renderBusy = false
+    }
 
     private fun updatePets(t: Float, dt: Float) {
         ppAccum += dt
+        pendingDt = min(pendingDt + dt, 0.12f)
         val interval = FpsSetting.intervalSeconds(spriteFps)
-        if (ppAccum < interval) return
-        spriteRenderCount++
-        val stepDt = ppAccum
+        if (ppAccum < interval || renderBusy) return
         ppAccum = min(ppAccum - interval, interval)
+        val stepDt = pendingDt
+        pendingDt = 0f
         val scale = max(52f, min(220f, baseW * 1.15f * min(density, 2f) / 2.5f))
+        // Cm subjek fokus/teken yg render ngikutin zoom. Hewan lain
+        // di viewport zoom itu latar: skala normal + upscale GPU,
+        // bkn ikut raster 2,6x linear (6,8x pixel) semua berlima.
+        val subject = focused ?: pressAnimal
+            ?: if (camZoom > 1.05f) lastSubject else null
+        if (subject != null) lastSubject = subject
+        val jobs = ArrayList<RenderJob>(animals.size)
         for (a in animals) {
             var aux = 0f
             val mode = when {
@@ -1506,37 +1597,22 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
             val eye = if (a.trick == null && a.state == "sleep") 0.05f
                 else eyeOpen(a, stepDt) * a.eyeK
             val cap = if (a.id == "cat") max(44f, scale * 0.72f) else scale
-            // Pas kamera zoom fokus, sprite tampil lbh gede:
-            // render lbh tajam ngikutin zoom (cap mesin 320).
+            val zoomK = if (a === subject) max(1f, camZoom) else 1f
             val destWidthPx = baseW * depthScale(a.y) * a.def.sizeK *
-                density * camZoom
+                density * zoomK
             val petScale = spriteRenderScale(
-                destWidthPx, min(320f, cap * max(1f, camZoom))
+                destWidthPx, min(320f, cap * zoomK)
             )
-            a.buffer.clear()
-            val packed = Pitterpat.render(
-                a.def.idx, petScale, mode, t + a.phase,
-                atan2(-a.hy, a.hx), a.sitAmt,
-                if (mode == MODE_WALK) 0.06f else a.leanAmt,
-                headYaw, headPitch, eye, aux, stepDt, a.buffer
+            jobs.add(
+                RenderJob(
+                    a, petScale, mode, t + a.phase, atan2(-a.hy, a.hx),
+                    a.sitAmt, if (mode == MODE_WALK) 0.06f else a.leanAmt,
+                    headYaw, headPitch, eye, aux, stepDt, a.trick != null
+                )
             )
-            if (packed != 0) {
-                val w = packed shr 16
-                val h = packed and 0xFFFF
-                var bmp = a.sprite
-                if (bmp == null || bmp.width != w || bmp.height != h) {
-                    bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                    a.sprite = bmp
-                }
-                a.buffer.position(0)
-                bmp.copyPixelsFromBuffer(a.buffer)
-                // Bitmap dimutasi tiap render: kasih tau HWUI biar
-                // texture-nya di-upload ulang sebelum digambar, ga
-                // nyajiin edge basi/pucat dr frame sebelumnya.
-                bmp.prepareToDraw()
-            }
-            a.drift = if (a.trick != null) Pitterpat.drift(a.def.idx) else 0f
         }
+        renderBusy = true
+        ensureRenderHandler().post { runRenderJobs(jobs) }
     }
 
     // ---------- paint event ----------
@@ -1817,6 +1893,14 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
     fun pause() {
         running = false
         Choreographer.getInstance().removeFrameCallback(this)
+    }
+
+    override fun onDetachedFromWindow() {
+        pause()
+        renderThread?.quitSafely()
+        renderThread = null
+        renderHandler = null
+        super.onDetachedFromWindow()
     }
 
     override fun doFrame(frameTimeNanos: Long) {
