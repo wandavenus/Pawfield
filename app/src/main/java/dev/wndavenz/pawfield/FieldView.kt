@@ -8,6 +8,8 @@ import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RadialGradient
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffColorFilter
 import android.graphics.RectF
 import android.graphics.Shader
 import android.os.Handler
@@ -91,6 +93,56 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
     private var baseW = 160f
     private var backdrop: Bitmap? = null
     private var placed = false
+
+    // ---------- field tambahan + efek + kunci cuaca/waktu ----------
+    var currentField: String = FieldCatalog.DEFAULT_FIELD
+        private set
+    var fx: FxSettings = FxSettings()
+        private set
+    var weatherLock: String? = null
+        private set
+    var timeLockHour: Float? = null
+        private set
+    private var fieldProps: List<FieldPaint.Prop> = emptyList()
+    private class Footprint(val x: Float, val y: Float, val size: Float) {
+        var age = 0f
+    }
+    private val footprints = mutableListOf<Footprint>()
+    private val footprintAt = mutableMapOf<String, Float>()
+
+    fun setField(id: String) {
+        val v = FieldCatalog.validateField(id)
+        if (v == currentField && backdrop != null) return
+        currentField = v
+        footprints.clear()
+        if (W > 0f) paintBackdrop()
+        invalidate()
+    }
+
+    fun setFx(value: FxSettings) { fx = value; invalidate() }
+
+    fun setWeatherLock(id: String?) {
+        weatherLock = WeatherLock.validate(id)
+        weatherLock?.let { setWeather(it) }
+        invalidate()
+    }
+
+    fun setTimeLock(hour: Float?) {
+        timeLockHour = hour?.let { TimeLock.validateHour(it) }
+        timeLockHour?.let { env.hour = it }
+        invalidate()
+    }
+
+    fun weatherSummary(): String = weatherLock?.let {
+        "${WeatherLock.label(it)} · dikunci"
+    } ?: "Acak · ${WeatherLock.label(env.weather)}"
+
+    fun timeSummary(): String = timeLockHour?.let {
+        "Dikunci ${TimeLock.clockLabel(it)} · ${TimeLock.phaseLabel(it)}"
+    } ?: "Otomatis · ${TimeLock.clockLabel(env.hour)}"
+
+    fun currentHour(): Float = env.hour
+    fun currentWeather(): String = env.weather
 
     // ---------- tracking camera (fokus hewan) ----------
     // Pencet hewan: kamera zoom-in halus + ngikutin hewan itu
@@ -282,65 +334,16 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
 
     private fun hex(s: String) = Color.parseColor(s)
 
-    // ---------- backdrop rumput ----------
+    // ---------- backdrop field katalog ----------
     private fun paintBackdrop() {
         val bw = max(2, (W * density).roundToInt())
         val bh = max(2, (H * density).roundToInt())
         val bmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
         val b = Canvas(bmp)
         b.scale(density, density)
-        val grass = LinearGradient(
-            0f, 0f, 0f, H,
-            intArrayOf(hex("#d9f4c9"), hex("#b9e8b2"), hex("#93d39c"), hex("#7fc48c")),
-            floatArrayOf(0f, 0.35f, 0.75f, 1f), Shader.TileMode.CLAMP
-        )
-        paint.shader = grass
-        paint.style = Paint.Style.FILL
-        b.drawRect(0f, 0f, W, H, paint)
-        paint.shader = null
-        val patchColors = arrayOf(
-            intArrayOf(255, 255, 255), intArrayOf(110, 190, 125),
-            intArrayOf(230, 246, 190)
-        )
-        for (i in 0 until 90) {
-            val py = rnd.nextFloat().pow(1.35f) * H
-            val t = py / H
-            val px = rnd.nextFloat() * W
-            val rx = (30f + rnd.nextFloat() * 90f) * (0.35f + t)
-            val ry = rx * (0.16f + 0.1f * t)
-            val c = patchColors[rnd.nextInt(patchColors.size)]
-            val g = RadialGradient(
-                px, py, rx,
-                rgba(c[0], c[1], c[2], 0.05f + 0.1f * t),
-                rgba(c[0], c[1], c[2], 0f), Shader.TileMode.CLAMP
-            )
-            b.save()
-            b.translate(px, py); b.scale(1f, ry / rx); b.translate(-px, -py)
-            paint.shader = g
-            b.drawCircle(px, py, rx, paint)
-            b.restore()
-        }
-        paint.shader = null
-        paint.style = Paint.Style.STROKE
-        paint.strokeCap = Paint.Cap.ROUND
-        val strokes = (W * H / 2600f).roundToInt()
-        val path = Path()
-        for (j in 0 until strokes) {
-            val gy = rnd.nextFloat().pow(1.5f) * H
-            val gt = gy / H
-            val gx = rnd.nextFloat() * W
-            val len = 2f + gt * 7f * rnd.nextFloat()
-            val lean = (rnd.nextFloat() - 0.5f) * len * 0.7f
-            paint.color = if (rnd.nextFloat() < 0.5f)
-                rgba(84, 158, 102, 0.10f + 0.14f * gt)
-            else rgba(214, 246, 205, 0.12f + 0.16f * gt)
-            paint.strokeWidth = 1f + gt * 1.1f
-            path.reset()
-            path.moveTo(gx, gy)
-            path.quadTo(gx + lean * 0.4f, gy - len * 0.6f, gx + lean, gy - len)
-            b.drawPath(path, paint)
-        }
-        paint.style = Paint.Style.FILL
+        val props = mutableListOf<FieldPaint.Prop>()
+        FieldPaint.paint(b, W, H, currentField, props, density)
+        fieldProps = props
         backdrop = bmp
     }
 
@@ -660,7 +663,8 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
     private fun precipW() = weatherW("drizzle") * 0.45f + weatherW("rain")
     private fun envSpeedK() =
         (1 - weatherW("foggy") * 0.35f) * (1 - envDarkness() * 0.15f) *
-            (1 + weatherW("rain") * 0.12f) * (1 - weatherW("windy") * 0.08f)
+            (1 + weatherW("rain") * 0.12f) * (1 - weatherW("windy") * 0.08f) *
+            FieldCatalog.fieldSpeedK(currentField)
 
     private fun pickWeighted(table: Map<String, Float>): String {
         var total = 0f; for (v in table.values) total += v
@@ -690,7 +694,8 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
         env.weather = type
         env.weatherIn = 60f + rnd.nextFloat() * 90f
         if (instant) for (n in weatherNames) env.weatherWeights[n] = if (n == type) 1f else 0f
-        if (wasWet && (type == "clear" || type == "cloudy") && envDarkness() < 0.45f)
+        if (wasWet && (type == "clear" || type == "cloudy") && envDarkness() < 0.45f &&
+            FieldCatalog.cheerfulWeatherAllowed(currentField))
             env.rainbow = 18f
     }
 
@@ -715,7 +720,10 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
     private fun updateEnv(dt: Float) {
         env.clock += dt
         val prevHour = env.hour
-        env.hour += dt / env.dayLength * 24f
+        // Waktu dikunci pemilik: jam diam di preset/slider,
+        // siklus lanjut lg pas Jalan Otomatis dipilih.
+        if (timeLockHour != null) env.hour = timeLockHour!!
+        else env.hour += dt / env.dayLength * 24f
         if (env.hour >= 24f) {
             env.hour -= 24f
             env.dayLength = 240f + rnd.nextFloat() * 120f
@@ -745,7 +753,11 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
             }
         }
         env.weatherIn -= dt
-        if (env.weatherIn <= 0) {
+        if (weatherLock != null) {
+            // Cuaca dikunci sampe Acak dipilih lg.
+            if (env.weather != weatherLock) setWeather(weatherLock!!)
+            env.weatherIn = 60f
+        } else if (env.weatherIn <= 0) {
             val table = weatherTable()
             table[env.weather] = 0f
             setWeather(pickWeighted(table))
@@ -777,13 +789,56 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
         return x - kotlin.math.floor(x)
     }
 
-    private fun butterflyAlpha() = clamp01(
+    private fun butterflyAlpha() = if (!FieldCatalog.cheerfulWeatherAllowed(currentField) ||
+        currentField == "danau" || currentField == "salju") 0f else clamp01(
         (seasonW("spring") + seasonW("summer")) *
             (weatherW("clear") + weatherW("cloudy") * 0.6f) *
             (1 - envDarkness()) * (1 - precipW())
     )
 
     private fun paintEnvGround(c: Canvas) {
+        // Bayangan awan efek (default mati): gumpalan lobed jalan
+        // pelan, makin pekat mendung, tetep tipis pas malam.
+        if (fx.cloudShadow) {
+            val cloudFxW = clamp01(0.45f + weatherW("cloudy") * 0.55f +
+                weatherW("rain") * 0.4f - envDarkness() * 0.55f)
+            for (i in 0 until 5) {
+                val hx = hash(i * 17.3f + env.seed); val hy = hash(i * 6.1f + env.seed)
+                val x = ((hx * (W + 560f) + env.clock * (16f + hx * 14f)) % (W + 560f)) - 280f
+                val y = hy * H
+                val cr = baseW * (1.2f + hx * 1.3f)
+                drawRadial(c, cloudBitmap, x, y, cr, cr * 0.42f, cloudFxW * 1.6f)
+                drawRadial(c, cloudBitmap, x + cr * 0.45f, y + cr * 0.1f,
+                    cr * 0.6f, cr * 0.28f, cloudFxW * 1.4f)
+            }
+        }
+        // Jejak kaki bulet-bulet, cm Ladang Salju.
+        if (fx.footprints && FieldCatalog.footprintsAllowed(currentField)) {
+            for (f in footprints) {
+                val a = (1f - f.age / 14f).coerceIn(0f, 1f)
+                paint.color = rgba(150, 185, 220, 0.55f * a)
+                c.drawOval(RectF(f.x - f.size, f.y - f.size * 0.55f,
+                    f.x + f.size, f.y + f.size * 0.55f), paint)
+            }
+        }
+        if (currentField == "danau") paintLakeLive(c)
+        if (fx.reflection && precipW() > 0.25f &&
+            currentField != "pantai" && currentField != "danau") {
+            for (i in 0 until 7) {
+                val hx = hash(i * 12.9f + env.seed); val hy = hash(i * 5.1f + env.seed)
+                val px = hx * W; val py = hy * H
+                val rx = baseW * (0.35f + hx * 0.4f) * (0.5f + py / H)
+                paint.color = rgba(165, 200, 225, 0.4f * precipW())
+                c.drawOval(RectF(px - rx, py - rx * 0.28f, px + rx, py + rx * 0.28f), paint)
+            }
+            paint.alpha = 255
+        }
+        // Dekor musim (bunga/daun/petak salju) cm field rumput;
+        // field lain warnanya sendiri, ga ditimpa tint musim.
+        if (currentField != "rumput" && currentField != "bunga") {
+            paint.alpha = 255
+            return
+        }
         val tints = mapOf(
             "spring" to rgba(168, 242, 168, 0.10f),
             "summer" to rgba(52, 176, 84, 0.09f),
@@ -840,16 +895,6 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
                 drawRadial(c, snowBitmap, x, y, rx, rx * 0.34f, winter)
             }
         }
-        val cloudW = clamp01(weatherW("cloudy") + weatherW("rain") * 0.7f + weatherW("drizzle") * 0.4f)
-        if (cloudW > 0.03f) {
-            for (i in 0 until 5) {
-                val hx = hash(i * 13.7f + env.seed); val hy = hash(i * 4.9f + env.seed)
-                val x = ((hx * (W + 520f) + env.clock * (14f + hx * 12f)) % (W + 520f)) - 260f
-                val y = hy * H
-                val cr = baseW * (1.1f + hx * 1.2f)
-                drawRadial(c, cloudBitmap, x, y, cr, cr * 0.42f, cloudW)
-            }
-        }
         if (env.rainbow > 0) {
             val progress = 1f - env.rainbow / 18f
             val alpha = sin(progress * PI.toFloat()) * 0.5f * (1 - envDarkness())
@@ -881,6 +926,40 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
         floatArrayOf(18.8f, 255f, 116f, 78f, 0.25f), floatArrayOf(19.8f, 88f, 68f, 140f, 0.38f),
         floatArrayOf(21f, 18f, 28f, 74f, 0.50f), floatArrayOf(24f, 16f, 26f, 70f, 0.50f)
     )
+
+    /** Danau Cermin live: glitter jam + riak kaki. */
+    private fun paintLakeLive(c: Canvas) {
+        val t = env.clock
+        val dark = envDarkness(); val golden = envGolden()
+        val glitter = max(golden, dark * 0.8f) + 0.25f
+        for (i in 0 until 70) {
+            val hx = hash(i * 3.9f + env.seed); val hy = hash(i * 7.1f + env.seed)
+            val tw = 0.4f + 0.6f * abs(sin(t * 2.2f + i * 2.7f))
+            paint.color = if (golden > dark) rgba(255, 205, 120, glitter * tw * 0.8f)
+                else rgba(230, 240, 255, glitter * tw * 0.7f)
+            val gx = W * 0.5f + (hx - 0.5f) * W * (0.25f + hy * 0.6f)
+            c.drawOval(RectF(gx - 5f - hx * 9f, hy * H - 1.2f,
+                gx + 5f + hx * 9f, hy * H + 1.2f), paint)
+        }
+        if (dark > 0.35f) {
+            for (i in 0 until 60) {
+                val hx = hash(i * 5.7f + 31f); val hy = hash(i * 9.9f + 17f)
+                paint.color = rgba(255, 252, 240, dark * 0.65f *
+                    (0.5f + 0.5f * abs(sin(t * 1.4f + i))))
+                c.drawCircle(hx * W, hy * H, 1f + hx * 1.3f, paint)
+            }
+        }
+        paint.style = Paint.Style.STROKE; paint.strokeWidth = 1.6f
+        for (a in animals) {
+            val moving = a.speedNow > 8f
+            val cycle = (t * if (moving) 0.9f else 0.35f + a.phase) % 1f
+            val s = depthScale(a.y) * a.def.sizeK
+            val r = baseW * s * (0.16f + cycle * 0.3f)
+            paint.color = rgba(255, 255, 255, (1f - cycle) * 0.5f)
+            c.drawOval(RectF(a.x - r, a.y - r * 0.32f, a.x + r, a.y + r * 0.32f), paint)
+        }
+        paint.style = Paint.Style.FILL; paint.alpha = 255
+    }
 
     private fun paintEnvFront(c: Canvas) {
         val t = env.clock
@@ -917,7 +996,8 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
                 c.drawCircle(hx * W, hy.pow(1.6f) * H * 0.85f, 0.8f + hx * 1.4f, paint)
             }
         }
-        val fireflyW = clamp01(dark * 1.1f + golden * 0.55f - 0.25f) * (1 - precipW())
+        val fireflyW = if (FieldCatalog.cheerfulWeatherAllowed(currentField))
+            clamp01(dark * 1.1f + golden * 0.55f - 0.25f) * (1 - precipW()) else 0f
         if (fireflyW > 0.03f) {
             val flies = (26 * particleK).roundToInt()
             for (i in 0 until flies) {
@@ -948,7 +1028,8 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
                 drawRadial(c, fogBitmap, x, y, fr, fr * 0.30f, fogW)
             }
         }
-        val winter = seasonW("winter")
+        // Di Ladang Salju hujan turun jd salju.
+        val winter = if (currentField == "salju") 1f else seasonW("winter")
         val rainA = precipW() * (1 - winter)
         val snowA = precipW() * winter
         if (rainA > 0.02f) {
@@ -1010,7 +1091,9 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
             }
             paint.alpha = 255
         }
-        val fallW = max(seasonW("spring"), seasonW("autumn")) *
+        val fallW = if (!FieldCatalog.cheerfulWeatherAllowed(currentField) ||
+            currentField == "danau" || currentField == "salju") 0f else
+            max(seasonW("spring"), seasonW("autumn")) *
             (1 - precipW()) * (1 - windW * 0.6f)
         if (fallW > 0.03f) {
             val autumn = seasonW("autumn") > seasonW("spring")
@@ -1031,6 +1114,38 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
                 c.restore()
             }
             paint.alpha = 255
+        }
+        // Partikel ambient otomatis (tanpa toggle): serbuk sari
+        // siang cerah, abu jatuh di Kota Berkabut.
+        val pollenW = clamp01((1f - dark) * (weatherW("clear") + weatherW("cloudy") * 0.5f) *
+            (1f - precipW())) * if (currentField == "tandus") 0f else 1f
+        if (pollenW > 0.03f) {
+            val motes = (42 * pollenW * particleK).roundToInt()
+            for (i in 0 until motes) {
+                val hx = hash(i * 4.7f + env.seed); val hy = hash(i * 8.3f + env.seed)
+                val x = hx * W + sin(t * (0.3f + hx * 0.4f) + i * 1.7f) * 26f
+                val y = ((hy * (H + 40f) + t * (7f + hx * 9f)) % (H + 40f)) - 20f
+                paint.color = rgba(255, 240, 170, 0.55f * pollenW *
+                    (0.5f + 0.5f * abs(sin(t * 1.8f + i * 2.3f))))
+                c.drawCircle(x, y, 1.4f + hx * 1.8f, paint)
+            }
+        }
+        if (currentField == "tandus") {
+            val ash = (70 * particleK).roundToInt()
+            for (i in 0 until ash) {
+                val hx = hash(i * 2.9f + env.seed); val hy = hash(i * 6.3f + env.seed)
+                val y = ((hy * (H + 40f) + t * (16f + hx * 22f)) % (H + 40f)) - 20f
+                val x = hx * W + sin(t * (0.5f + hx) + i * 2.1f) * 30f
+                paint.color = rgba(232, 234, 230, 0.35f + hx * 0.4f)
+                c.drawCircle(x, y, 1.2f + hx * 2.2f, paint)
+            }
+            // kabut bergeser di depan hewan
+            for (i in 0 until 5) {
+                val hx = hash(i * 11.7f + env.seed); val hy = hash(i * 4.3f + env.seed)
+                val x = ((hx * (W + 520f) + t * (11f + hx * 9f)) % (W + 520f)) - 260f
+                val fr = baseW * (1.5f + hx * 1.5f)
+                drawRadial(c, fogBitmap, x, (0.15f + hy * 0.8f) * H, fr, fr * 0.26f, 0.85f)
+            }
         }
         val bAlpha = butterflyAlpha()
         if (bAlpha > 0.03f) {
@@ -1274,7 +1389,22 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
             return dist
         }
         a.state = "walk"
-        a.thx = dx / dist; a.thy = dyWorld / dist
+        var dhx = dx / dist; var dhy = dyWorld / dist
+        // Fisik objek: heading dibelokin ngelilingi collider
+        // (repulsi + geser tangen), resolve keras di bawah.
+        for (prop in fieldProps) for (col in prop.colliders) {
+            val nearX = if (col.segment) col.x.coerceIn(min(col.x, col.x2), max(col.x, col.x2)) else col.x
+            val ox = a.x - nearX; val oy = (a.y - col.y) / 0.45f
+            val od = hypot(ox, oy)
+            val near = bodyRadius(a) + col.r + baseW * 0.22f
+            if (od > 0.001f && od < near) {
+                val push = (near - od) / near * 1.1f
+                dhx += (ox / od) * push - (oy / od) * push * 0.55f
+                dhy += (oy / od) * push + (ox / od) * push * 0.55f
+            }
+        }
+        val dl2 = hypot(dhx, dhy).let { if (it == 0f) 1f else it }
+        a.thx = dhx / dl2; a.thy = dhy / dl2
         steerHeading(a, dt, if (speedK > 1.15f) 6.6f else 5.2f)
         val calm = if (reduced) 0.7f else 1f
         val ease = 0.45f + 0.55f * min(1f, dist / (baseW * 0.8f))
@@ -1477,6 +1607,60 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
         a.lift = hop * s * if (reduced) 0.5f else 1f
     }
 
+    // ---------- fisik badan + objek ----------
+    private fun bodyRadius(a: Animal): Float =
+        baseW * depthScale(a.y) * a.def.sizeK * 0.30f
+
+    /**
+     * Resolve tabrakan tiap langkah: hewan-hewan (tidur ga bs
+     * digeser, duduk hampir ga, jalan saling dorong) + hewan-
+     * objek Kota Berkabut (collider kaki, pagar segmen +
+     * gerbang). Iterasi 3x biar rantai dorongan stabil, posisi
+     * tetep di dlm ladang, ga ada teleport.
+     */
+    private fun resolveCollisions() {
+        val bodies = animals.map {
+            Physics.Body(it.x, it.y, bodyRadius(it),
+                Physics.massFor(it.state, it.trick != null))
+        }
+        repeat(3) {
+            for (i in animals.indices) for (j in i + 1 until animals.size) {
+                Physics.resolvePair(bodies[i], bodies[j])
+            }
+            for (i in animals.indices) {
+                for (prop in fieldProps) for (col in prop.colliders) {
+                    if (col.segment) Physics.resolveSegment(
+                        bodies[i], col.x, col.y, col.x2, col.y2, col.r)
+                    else Physics.resolveCircle(bodies[i], col.x, col.y, col.r)
+                }
+            }
+            val margin = baseW * 0.16f
+            for (b in bodies) {
+                b.x = b.x.coerceIn(margin, max(margin, W - margin))
+                b.y = b.y.coerceIn(fieldTop, fieldBottom)
+            }
+        }
+        animals.forEachIndexed { i, a -> a.x = bodies[i].x; a.y = bodies[i].y }
+    }
+
+    private fun updateFootprints(dt: Float) {
+        if (!fx.footprints || !FieldCatalog.footprintsAllowed(currentField)) {
+            if (footprints.isNotEmpty()) footprints.clear()
+            return
+        }
+        for (a in animals) {
+            val last = footprintAt[a.id] ?: 0f
+            if (a.speedNow > 14f && env.clock - last > 0.34f) {
+                footprintAt[a.id] = env.clock
+                val s = depthScale(a.y) * a.def.sizeK
+                footprints.add(Footprint(a.x, a.y + baseW * s * 0.02f,
+                    baseW * s * 0.075f))
+                if (footprints.size > 240) footprints.removeAt(0)
+            }
+        }
+        footprints.removeAll { it.age += dt; it.age > 14f }
+    }
+
     // ---------- render sprite: pace adaptif resep web ----------
     private var ppAccum = 1f
     private var elapsed = 0f
@@ -1652,51 +1836,74 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
         ensureRenderHandler().post { runRenderJobs(jobs, fps) }
     }
 
+    private var picnicBmp: Bitmap? = null
+    private var picnicBmpRx = 0f
+    private fun picnicBitmap(prx: Float): Bitmap {
+        picnicBmp?.let { if (abs(picnicBmpRx - prx) < 2f) return it }
+        val scale = max(1f, density)
+        val bmp = Bitmap.createBitmap(
+            max(2, (prx * 2f * scale).roundToInt()),
+            max(2, (prx * 1.24f * scale).roundToInt()), Bitmap.Config.ARGB_8888)
+        val bc = Canvas(bmp)
+        bc.scale(scale, scale)
+        FieldPaint.paintPicnicSpread(bc, prx, prx * 0.62f, prx)
+        picnicBmp = bmp; picnicBmpRx = prx
+        return bmp
+    }
+
     // ---------- paint event ----------
     private fun paintEventGround(c: Canvas, ev: Event) {
         val t = ev.t
         if (ev.type == "picnic") {
-            val grow = envelope(t, ev.dur, 1.6f, 1.6f)
+            // Karpet persegi panjang penuh makanan, TANPA
+            // keranjang, muncul/hilang glitch ~0,9 dtk.
             val pcx = fx(0.5f); val pcy = fy(0.52f)
-            val prx = min(W * 0.3f, baseW * 0.92f) * (0.6f + 0.4f * grow)
-            val pry = prx * 0.45f
-            c.save()
-            val clip = Path()
-            clip.addOval(RectF(pcx - prx, pcy - pry, pcx + prx, pcy + pry), Path.Direction.CW)
-            c.clipPath(clip)
-            val cell = prx / 4f
-            for (gx in -4 until 4) {
-                for (gy in -3 until 3) {
-                    paint.color = if ((gx + gy) % 2 == 0) hex("#fff6ea") else hex("#f3a8b8")
-                    paint.alpha = (grow * 255).roundToInt()
-                    c.drawRect(
-                        pcx + gx * cell, pcy + gy * cell * 0.55f,
-                        pcx + (gx + 1) * cell + 1f, pcy + (gy + 1) * cell * 0.55f + 1f, paint
-                    )
+            val prx = min(W * 0.34f, baseW * 1.02f)
+            val glitch = if (reduced) 0f else Physics.glitchAmount(t, ev.dur)
+            val fade = envelope(t, ev.dur, 0.25f, 0.3f)
+            val spread = picnicBitmap(prx)
+            val dest = RectF(pcx - prx, pcy - prx * 0.62f, pcx + prx, pcy + prx * 0.62f)
+            if (glitch <= 0.01f) {
+                spritePaint.alpha = (fade * 255).roundToInt()
+                c.drawBitmap(spread, null, dest, spritePaint)
+                spritePaint.alpha = 255
+            } else {
+                // Potongan horizontal robek + RGB split + kedip
+                // + noise, cm karpetnya, hewan ga ikut glitch.
+                val flicker = 0.55f + 0.45f * abs(sin(t * 47f))
+                val slices = 9
+                for (i in 0 until slices) {
+                    val srcTop = spread.height * i / slices
+                    val srcBot = spread.height * (i + 1) / slices
+                    val off = (hash(i * 7.3f + (t * 18f).toInt()) - 0.5f) *
+                        prx * 0.22f * glitch
+                    val dst = RectF(dest.left + off,
+                        dest.top + dest.height() * i / slices,
+                        dest.right + off,
+                        dest.top + dest.height() * (i + 1) / slices)
+                    val src = android.graphics.Rect(0, srcTop, spread.width, srcBot)
+                    for ((tint, dx) in listOf(
+                        Color.rgb(255, 60, 80) to -3.5f * glitch,
+                        Color.rgb(60, 220, 255) to 3.5f * glitch)) {
+                        spritePaint.colorFilter = PorterDuffColorFilter(tint, PorterDuff.Mode.SRC_IN)
+                        spritePaint.alpha = (fade * flicker * 120 * glitch).roundToInt()
+                        c.drawBitmap(spread, src,
+                            RectF(dst.left + dx, dst.top, dst.right + dx, dst.bottom),
+                            spritePaint)
+                    }
+                    spritePaint.colorFilter = null
+                    spritePaint.alpha = (fade * flicker * 255).roundToInt()
+                    c.drawBitmap(spread, src, dst, spritePaint)
                 }
+                spritePaint.alpha = 255
+                for (i in 0 until 40) {
+                    paint.color = rgba(255, 255, 255,
+                        glitch * 0.5f * hash(i * 3.1f + (t * 24f).toInt()))
+                    c.drawRect(dest.left + hash(i * 9.7f + (t * 24f).toInt()) * dest.width(),
+                        dest.top + hash(i * 5.3f) * dest.height(), 3f, 1.6f, paint)
+                }
+                paint.alpha = 255
             }
-            val snacks = arrayOf(
-                floatArrayOf(-0.3f, -0.1f), floatArrayOf(0.05f, 0.15f),
-                floatArrayOf(0.35f, -0.05f), floatArrayOf(-0.05f, -0.3f)
-            )
-            val snackColors = arrayOf("#f6c453", "#e8836b", "#a7d7a0", "#f3a8b8")
-            snacks.forEachIndexed { i, s ->
-                paint.color = hex(snackColors[i])
-                paint.alpha = (grow * 255).roundToInt()
-                val sx = pcx + s[0] * prx; val sy = pcy + s[1] * pry * 2f
-                c.drawOval(
-                    RectF(sx - baseW * 0.045f, sy - baseW * 0.032f,
-                        sx + baseW * 0.045f, sy + baseW * 0.032f), paint
-                )
-            }
-            c.restore()
-            paint.style = Paint.Style.STROKE
-            paint.strokeWidth = 2f
-            paint.color = hex("#e58aa0")
-            paint.alpha = (grow * 0.5f * 255).roundToInt()
-            c.drawOval(RectF(pcx - prx, pcy - pry, pcx + prx, pcy + pry), paint)
-            paint.style = Paint.Style.FILL
-            paint.alpha = 255
         } else if (ev.type == "race") {
             val laneAlpha = envelope(t, ev.dur, 1.2f, 1.2f)
             paint.style = Paint.Style.STROKE
@@ -1725,14 +1932,37 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
             }
         }
         if (ev.type == "chase" || ev.type == "race") {
+            // Debu kaki: kepulan feathered di belakang arah
+            // lari, skala kedalaman, warna field, fade kecepatan.
+            // (Elips krem solid lama kebaca shadow putih.)
+            val dustColor = when (currentField) {
+                "pantai" -> intArrayOf(232, 205, 160)
+                "tandus" -> intArrayOf(170, 175, 170)
+                "salju" -> intArrayOf(255, 255, 255)
+                "danau" -> intArrayOf(210, 235, 250)
+                else -> intArrayOf(190, 220, 175)
+            }
             for (a in animals) {
                 if (a.speedNow < 40f) continue
-                paint.color = rgba(240, 246, 220, 0.35f)
-                val cx = a.x - a.hx * baseW * 0.22f
-                c.drawOval(
-                    RectF(cx - baseW * 0.13f, a.y + 2f - baseW * 0.045f,
-                        cx + baseW * 0.13f, a.y + 2f + baseW * 0.045f), paint
-                )
+                val s = depthScale(a.y) * a.def.sizeK
+                val strength = min(1f, (a.speedNow - 40f) / 90f)
+                for (k in 0 until 3) {
+                    val back = baseW * s * (0.2f + k * 0.16f)
+                    val cx = a.x - a.hx * back
+                    val cy = a.y - a.hy * back * 0.45f + 2f
+                    val r = baseW * s * (0.09f + k * 0.035f) *
+                        (0.8f + 0.2f * sin(elapsed * 9f + a.phase + k))
+                    paint.shader = RadialGradient(cx, cy, r,
+                        rgba(dustColor[0], dustColor[1], dustColor[2],
+                            0.20f * strength * (1f - k * 0.28f)),
+                        rgba(dustColor[0], dustColor[1], dustColor[2], 0f),
+                        Shader.TileMode.CLAMP)
+                    c.save(); c.translate(cx, cy); c.scale(1f, 0.42f)
+                    c.translate(-cx, -cy)
+                    c.drawCircle(cx, cy, r, paint)
+                    c.restore()
+                    paint.shader = null
+                }
             }
         }
     }
@@ -1781,54 +2011,19 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
         // alpha/shader from the environment/event passes above.
         paint.alpha = 255
         paint.shader = null
-        val order = animals.sortedBy { it.y }
-        for (a in order) {
-            val s = depthScale(a.y) * a.def.sizeK
-            val w = baseW * s
-            val h = w * 2.35f / 2.5f
-            val shadowK = 1f - min(0.35f, a.lift / max(40f, baseW) * 1.6f)
-            val shRx = w * 0.24f * shadowK
-            val shRy = w * 0.068f * shadowK
-            val shCy = a.y + h * 0.015f
-            canvas.save()
-            canvas.translate(a.x, shCy)
-            canvas.scale(1f, shRy / shRx)
-            paint.shader = RadialGradient(
-                0f, 0f, shRx,
-                intArrayOf(rgba(61, 122, 74, 0.26f), rgba(61, 122, 74, 0.195f),
-                    rgba(61, 122, 74, 0f)),
-                floatArrayOf(0f, 0.65f, 1f), Shader.TileMode.CLAMP
-            )
-            canvas.drawCircle(0f, 0f, shRx, paint)
-            paint.shader = null
-            canvas.restore()
-            val bmp = a.sprite ?: continue
-            // Snap rect tujuan ke pixel device bulat (di ruang
-            // layar, sesudah transform kamera): bitmap dirender
-            // ~1:1 sama tujuan (spriteRenderScale), jd sampling GPU
-            // pas di tengah texel, ga nge-blur outline ink tipis ke
-            // pixel transparan di sebelahnya (fringe pucat di device).
-            fun snapWorldX(wx: Float): Float {
-                val screenDp = (wx - camCx) * camZoom + W / 2f
-                val snapped = (screenDp * density).roundToInt() / density
-                return camCx + (snapped - W / 2f) / camZoom
-            }
-            fun snapWorldY(wy: Float): Float {
-                val screenDp = (wy - camCy) * camZoom + H / 2f
-                val snapped = (screenDp * density).roundToInt() / density
-                return camCy + (snapped - H / 2f) / camZoom
-            }
-            canvas.drawBitmap(
-                bmp, null,
-                RectF(
-                    snapWorldX(a.x - w / 2),
-                    snapWorldY(a.y - h * 0.74f - a.lift),
-                    snapWorldX(a.x + w / 2),
-                    snapWorldY(a.y - h * 0.74f - a.lift + h)
-                ),
-                spritePaint
-            )
+        // Hewan + objek tegak di-y-sort bareng: lewat belakang
+        // tiang ketutup tiangnya, di depan nutupin tiang.
+        val drawables = mutableListOf<Pair<Float, () -> Unit>>()
+        for (prop in fieldProps) {
+            drawables.add(prop.baseY to {
+                canvas.drawBitmap(prop.bitmap, null,
+                    RectF(prop.x, prop.y, prop.x + prop.w, prop.y + prop.h),
+                    spritePaint)
+            })
         }
+        for (a in animals) drawables.add(a.y to { drawAnimal(canvas, a) })
+        drawables.sortBy { it.first }
+        for ((_, draw) in drawables) draw()
         evCur?.let { paintEventFront(canvas, it) }
         canvas.restore()
         // Lapisan depan lingkungan (tint waktu, hujan, kabut,
@@ -1836,7 +2031,151 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
         canvas.save()
         canvas.scale(density, density)
         paintEnvFront(canvas)
+        if (fx.grade) paintGrade(canvas)
         canvas.restore()
+    }
+
+    /** Vignette + color grade ngikutin jam (efek, default mati). */
+    private fun paintGrade(c: Canvas) {
+        val dark = envDarkness(); val golden = envGolden()
+        val gradeColor = when {
+            golden > 0.4f -> rgba(255, 170, 90, 0.13f * golden)
+            dark > 0.4f -> rgba(50, 70, 140, 0.16f * dark)
+            else -> rgba(255, 244, 200, 0.05f)
+        }
+        paint.color = gradeColor
+        c.drawRect(0f, 0f, W, H, paint)
+        paint.shader = RadialGradient(W / 2f, H / 2f, max(W, H) * 0.72f,
+            rgba(20, 30, 26, 0f), rgba(20, 30, 26, 0.34f), Shader.TileMode.CLAMP)
+        c.drawRect(0f, 0f, W, H, paint)
+        paint.shader = null; paint.alpha = 255
+    }
+
+    private val thumbCache = mutableMapOf<String, Pair<Bitmap, Bitmap>>()
+    private fun reflectionThumb(a: Animal, src: Bitmap): Bitmap {
+        thumbCache[a.id]?.let { if (it.first === src) return it.second }
+        val thumb = Bitmap.createScaledBitmap(src,
+            max(2, src.width / 4), max(2, src.height / 4), true)
+        thumbCache[a.id] = src to thumb
+        return thumb
+    }
+
+    private fun drawAnimal(canvas: Canvas, a: Animal) {
+        val s = depthScale(a.y) * a.def.sizeK
+        val w = baseW * s
+        val h = w * 2.35f / 2.5f
+        // Squash & stretch (efek): langkah/trick/napas.
+        var squashY = 1f; var squashX = 1f
+        if (fx.squash && !reduced) {
+            val amt = when {
+                a.trick != null -> sin(elapsed * 7f + a.phase) * 0.045f
+                a.state == "walk" && a.speedNow > 6f ->
+                    sin(a.walkPhase * 2f) * 0.05f
+                else -> sin(elapsed * 1.8f + a.phase) * 0.018f
+            }
+            squashY = 1f + amt; squashX = 1f - amt * 0.7f
+        }
+        val dw = w * squashX; val dh = h * squashY
+        val shadowK = 1f - min(0.35f, a.lift / max(40f, baseW) * 1.6f)
+        val shRx = w * 0.24f * shadowK
+        val shRy = w * 0.068f * shadowK
+        val shCy = a.y + h * 0.015f
+        // Refleksi: Danau Cermin selalu, field lain toggle.
+        // Pantai seluruh laut, fade in dr pinggiran, agak burik.
+        val reflectionStrength = when {
+            FieldCatalog.builtinReflection(currentField) -> 0.55f
+            !fx.reflection -> 0f
+            currentField == "pantai" -> 0.5f * Physics.beachReflectionStrength(
+                a.y, FieldPaint.shoreY(a.x, W, H), H)
+            currentField == "tandus" -> {
+                var best = 0f
+                for (pd in FieldPaint.FOG_PUDDLES) {
+                    val d = hypot(a.x - pd[0] * W, (a.y - pd[1] * H) / 0.45f)
+                    best = max(best, (1f - d / (W * 0.16f)).coerceIn(0f, 1f))
+                }
+                0.45f * best
+            }
+            precipW() > 0.25f -> 0.4f * precipW()
+            else -> 0f
+        }
+        val bmp0 = a.sprite
+        if (reflectionStrength > 0.02f && bmp0 != null) {
+            canvas.save()
+            canvas.translate(a.x, a.y + h * 0.02f)
+            canvas.scale(1f, -0.62f)
+            spritePaint.alpha = (reflectionStrength * 255).roundToInt()
+            if (currentField == "pantai") {
+                // Burik: gambar lewat thumbnail kecil diperbesar,
+                // dicache per sprite biar ga alokasi tiap frame.
+                val thumb = reflectionThumb(a, bmp0)
+                canvas.drawBitmap(thumb, null,
+                    RectF(-dw / 2f, -dh * 0.74f - a.lift, dw / 2f,
+                        -dh * 0.74f - a.lift + dh), spritePaint)
+            } else {
+                canvas.drawBitmap(bmp0, null,
+                    RectF(-dw / 2f, -dh * 0.74f - a.lift, dw / 2f,
+                        -dh * 0.74f - a.lift + dh), spritePaint)
+            }
+            spritePaint.alpha = 255
+            canvas.restore()
+        }
+        canvas.save()
+        canvas.translate(a.x, shCy)
+        canvas.scale(1f, shRy / shRx)
+        val shadowRgb = when (currentField) {
+            "salju" -> intArrayOf(150, 185, 220)
+            "pantai" -> intArrayOf(190, 150, 100)
+            "tandus" -> intArrayOf(40, 48, 44)
+            "danau" -> intArrayOf(70, 120, 170)
+            else -> intArrayOf(61, 122, 74)
+        }
+        paint.shader = RadialGradient(
+            0f, 0f, shRx,
+            intArrayOf(rgba(shadowRgb[0], shadowRgb[1], shadowRgb[2], 0.26f),
+                rgba(shadowRgb[0], shadowRgb[1], shadowRgb[2], 0.195f),
+                rgba(shadowRgb[0], shadowRgb[1], shadowRgb[2], 0f)),
+            floatArrayOf(0f, 0.65f, 1f), Shader.TileMode.CLAMP
+        )
+        canvas.drawCircle(0f, 0f, shRx, paint)
+        paint.shader = null
+        canvas.restore()
+        val bmp = a.sprite ?: return
+        fun snapWorldX(wx: Float): Float {
+            val screenDp = (wx - camCx) * camZoom + W / 2f
+            val snapped = (screenDp * density).roundToInt() / density
+            return camCx + (snapped - W / 2f) / camZoom
+        }
+        fun snapWorldY(wy: Float): Float {
+            val screenDp = (wy - camCy) * camZoom + H / 2f
+            val snapped = (screenDp * density).roundToInt() / density
+            return camCy + (snapped - H / 2f) / camZoom
+        }
+        val dest = RectF(
+            snapWorldX(a.x - dw / 2f),
+            snapWorldY(a.y - dh * 0.74f - a.lift),
+            snapWorldX(a.x + dw / 2f),
+            snapWorldY(a.y - dh * 0.74f - a.lift + dh)
+        )
+        // Rim light (efek): siluet tint digeser ke arah cahaya.
+        if (fx.rim) {
+            val dark = envDarkness(); val golden = envGolden()
+            val rimColor = when {
+                currentField == "tandus" -> Color.rgb(255, 226, 160)
+                golden > 0.35f -> Color.rgb(255, 190, 110)
+                dark > 0.5f -> Color.rgb(190, 210, 255)
+                else -> Color.rgb(255, 244, 200)
+            }
+            val dirX = if (env.hour < 12f) -1f else 1f
+            spritePaint.colorFilter = PorterDuffColorFilter(rimColor, PorterDuff.Mode.SRC_IN)
+            spritePaint.alpha = 165
+            canvas.drawBitmap(bmp, null,
+                RectF(dest.left + dirX * dw * 0.035f, dest.top - dh * 0.02f,
+                    dest.right + dirX * dw * 0.035f, dest.bottom - dh * 0.02f),
+                spritePaint)
+            spritePaint.colorFilter = null
+            spritePaint.alpha = 255
+        }
+        canvas.drawBitmap(bmp, null, dest, spritePaint)
     }
 
     // ---------- sentuh: ketuk trick, teken lama fokus ----------
@@ -1959,18 +2298,33 @@ class FieldView(context: Context) : View(context), Choreographer.FrameCallback {
             updateEnv(stepDt)
             updateEvent(stepDt)
             for (a in animals) updateAnimal(a, stepDt)
+            resolveCollisions()
+            updateFootprints(stepDt)
         }
         updateCamera(dt)
         updatePets(elapsed, dt)
         invalidate()
     }
 
-    /** Buat verifikasi/test: paksa event + baca keadaan. */
+    /** Debug Event (menu pemilik): trigger/hentikan/status. */
     fun debugForceEvent(type: String) {
         if (type !in eventDurs) return
         for (a in animals) { a.trick = null; a.drift = 0f }
         startEvent(type)
     }
+
+    fun debugStopEvent() { if (evCur != null) endEvent() }
+
+    data class EventStatus(val type: String?, val remaining: Float, val nextIn: Float)
+    fun eventStatus(): EventStatus = EventStatus(
+        evCur?.type, evCur?.let { max(0f, it.dur - it.t) } ?: 0f, evNextIn)
+
+    val eventTypes: List<Pair<String, String>> = listOf(
+        "picnic" to "Piknik Bareng", "parade" to "Parade",
+        "chase" to "Kejar-kejaran", "nap" to "Tidur Bareng",
+        "race" to "Lomba Lari"
+    )
+    fun eventDuration(type: String): Float = eventDurs[type] ?: 0f
 
     fun debugSnapshot(): String {
         val head = "fps:$spriteFps renders:$spriteRenderCount " +

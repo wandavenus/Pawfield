@@ -13,7 +13,9 @@ import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.SeekBar
+import android.widget.Switch
 import android.widget.TextView
 
 class MainActivity : Activity() {
@@ -28,6 +30,27 @@ class MainActivity : Activity() {
     private lateinit var infoName: TextView
     private lateinit var infoDetail: TextView
     private var focusedPet: FieldView.PetInfo? = null
+    private lateinit var fieldButton: TextView
+    private lateinit var gearButton: TextView
+    private var settingsPage: String? = null
+    private var insetTop = 0
+    private var insetBottom = 0
+    private lateinit var prefsRef: android.content.SharedPreferences
+    private val debugHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var debugStatusView: TextView? = null
+    private val debugPoll = object : Runnable {
+        override fun run() {
+            debugStatusView?.let { v ->
+                if (settingsPanel.visibility == View.VISIBLE && settingsPage == "debug") {
+                    val st = field.eventStatus()
+                    v.text = if (st.type != null)
+                        "Lagi jalan: ${field.eventTypes.firstOrNull { it.first == st.type }?.second} · sisa ${st.remaining.toInt()} dtk"
+                    else "Ga ada event jalan · event acak berikutnya ±${st.nextIn.toInt()} dtk"
+                    debugHandler.postDelayed(this, 500)
+                }
+            }
+        }
+    }
     private val fpsButtons = mutableMapOf<Int, TextView>()
     private lateinit var audio: AudioEngine
     private val envHandler = android.os.Handler(
@@ -70,6 +93,17 @@ class MainActivity : Activity() {
             )
         }
         field.onPetTap = { petId -> audio.playPet(petId) }
+        prefsRef = prefs
+        field.setField(FieldCatalog.validateField(
+            prefs.getString("field_id", FieldCatalog.DEFAULT_FIELD)))
+        field.setFx(FxSettings(
+            cloudShadow = prefs.getBoolean("fx_cloudShadow", false),
+            rim = prefs.getBoolean("fx_rim", false),
+            grade = prefs.getBoolean("fx_grade", false),
+            squash = prefs.getBoolean("fx_squash", false),
+            footprints = prefs.getBoolean("fx_footprints", false),
+            reflection = prefs.getBoolean("fx_reflection", false)
+        ))
         val root = FrameLayout(this)
         // Opt-out Force Dark buat seluruh pohon view (gear, panel
         // pengaturan + lisensi, dialog): inversi mode malam sistem/MIUI ngubah
@@ -99,10 +133,10 @@ class MainActivity : Activity() {
         // 2026-12-28). Tanpa toast.
         settingsPanel = buildSettingsPanel(prefs)
         val panelLp = FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.END)
-        panelLp.setMargins(dp(10), dp(52), dp(10), 0)
+        panelLp.setMargins(dp(10), dp(10), dp(10), dp(10))
         root.addView(settingsPanel, panelLp)
 
-        val gear = TextView(this).apply {
+        gearButton = TextView(this).apply {
             text = "⚙"
             textSize = 17f
             gravity = Gravity.CENTER
@@ -117,7 +151,22 @@ class MainActivity : Activity() {
         }
         val gearLp = FrameLayout.LayoutParams(dp(38), dp(38), Gravity.TOP or Gravity.END)
         gearLp.setMargins(dp(10), dp(10), dp(10), 0)
-        root.addView(gear, gearLp)
+        root.addView(gearButton, gearLp)
+
+        // Tombol Field Tambahan tetep misah di bawah settings
+        // (perintah pemilik), ikon bunga, dialog preview field.
+        fieldButton = TextView(this).apply {
+            text = "❀"
+            textSize = 17f
+            gravity = Gravity.CENTER
+            setTextColor(Color.argb(220, 190, 110, 150))
+            background = pill(Color.argb(110, 255, 251, 244))
+            contentDescription = "Field Tambahan"
+            setOnClickListener { showFieldDialog() }
+        }
+        val fieldLp = FrameLayout.LayoutParams(dp(38), dp(38), Gravity.TOP or Gravity.END)
+        fieldLp.setMargins(dp(10), dp(54), dp(10), 0)
+        root.addView(fieldButton, fieldLp)
 
         // Kotak dialog ngambang info pet: muncul pas kamera
         // fokus ke hewan, di bawah layar. Dipencet -> screen
@@ -140,7 +189,7 @@ class MainActivity : Activity() {
         field.onFocusInfo = { info -> onFocusInfo(info) }
 
         setContentView(root)
-        hideSystemBars()
+        setupTransparentBars(root)
     }
 
     /**
@@ -151,6 +200,7 @@ class MainActivity : Activity() {
      */
     private fun setSettingsPanelOpen(open: Boolean, sound: Boolean = true) {
         val wasOpen = settingsPanel.visibility == View.VISIBLE
+        if (open && !wasOpen) showSettingsPage(null)
         settingsPanel.visibility = if (open) View.VISIBLE else View.GONE
         if (sound && ::audio.isInitialized && open != wasOpen) {
             audio.playSfx(
@@ -282,6 +332,7 @@ class MainActivity : Activity() {
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
+            contentDescription = "Panel info pet"
             background = pill(Color.argb(238, 255, 251, 244), dp(24).toFloat())
             setPadding(dp(20), dp(14), dp(20), dp(16))
             elevation = dp(6).toFloat()
@@ -360,6 +411,8 @@ class MainActivity : Activity() {
             infoRoot.visibility == View.VISIBLE -> closePetInfo()
             // Back pas panel pengaturan kebuka: nutup panel dl,
             // bkn keluar zoom / keluar app.
+            settingsPanel.visibility == View.VISIBLE && settingsPage != null ->
+                showSettingsPage(null)
             settingsPanel.visibility == View.VISIBLE ->
                 setSettingsPanelOpen(false)
             field.hasPetFocus -> field.clearPetFocus()
@@ -367,96 +420,174 @@ class MainActivity : Activity() {
         }
     }
 
+    /**
+     * Panel pengaturan berjudul (perintah pemilik): daftar
+     * judul dgn ringkasan status, tap judul seluruh konten
+     * ganti jd pengaturan itu + tombol kembali. Field
+     * Tambahan tetep tombol misah di luar panel.
+     */
     private fun buildSettingsPanel(
         prefs: android.content.SharedPreferences
     ): LinearLayout {
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
-            // Sentuhan di dlm panel (termasuk area kosongnya)
-            // dimakan panel, ga jatuh ke scrim di bawahnya,
-            // jd ga ikut nutup. Tombol FPS + entri lisensi
-            // tetep jalan normal.
             isClickable = true
-            background = pill(Color.argb(235, 255, 251, 244), dp(18).toFloat())
+            background = pill(Color.argb(242, 255, 251, 244), dp(18).toFloat())
             setPadding(dp(16), dp(12), dp(16), dp(14))
-            // Panel + entri lisensi ikut opt-out Force Dark.
             if (android.os.Build.VERSION.SDK_INT >= 29) {
                 isForceDarkAllowed = false
             }
         }
-        panel.addView(TextView(this).apply {
-            text = "Pengaturan"
-            textSize = 15f
-            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-            setTextColor(Color.rgb(62, 92, 70))
-        })
-        panel.addView(TextView(this).apply {
-            text = "FPS sprite"
-            textSize = 12.5f
-            setTextColor(Color.rgb(96, 122, 102))
-            setPadding(0, dp(8), 0, dp(8))
-        })
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-        }
-        for (fps in FpsSetting.OPTIONS) {
-            val button = TextView(this).apply {
-                text = "$fps"
-                textSize = 14f
+        settingsPanelRef = panel
+        showSettingsPage(null)
+        return panel
+    }
+
+    private lateinit var settingsPanelRef: LinearLayout
+
+    private fun panelTitle(text: String) = TextView(this).apply {
+        this.text = text
+        textSize = 15f
+        typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+        setTextColor(Color.rgb(62, 92, 70))
+    }
+
+    private fun panelLabel(text: String, topPad: Int = 8) = TextView(this).apply {
+        this.text = text
+        textSize = 12.5f
+        setTextColor(Color.rgb(96, 122, 102))
+        setPadding(0, dp(topPad), 0, dp(6))
+    }
+
+    private fun chipRow(options: List<Pair<String, Boolean>>,
+                        onPick: (Int) -> Unit): LinearLayout {
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        options.forEachIndexed { i, (label, selected) ->
+            val chip = TextView(this).apply {
+                text = label
+                textSize = 13f
                 gravity = Gravity.CENTER
                 typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-                setPadding(dp(18), dp(8), dp(18), dp(8))
-                setOnClickListener {
-                    audio.playSfx(AudioAssets.UI_CLICK)
-                    // Langsung berlaku, kesimpen buat dibuka ulang.
-                    field.spriteFps = fps
-                    prefs.edit().putInt(FpsSetting.PREF_KEY, fps).apply()
-                    refreshFpsButtons()
-                }
+                setPadding(dp(12), dp(8), dp(12), dp(8))
+                background = pill(if (selected) Color.rgb(125, 190, 140)
+                    else Color.argb(160, 226, 240, 222))
+                setTextColor(if (selected) Color.WHITE else Color.rgb(62, 92, 70))
+                setOnClickListener { audio.playSfx(AudioAssets.UI_CLICK); onPick(i) }
             }
-            fpsButtons[fps] = button
             val lp = LinearLayout.LayoutParams(-2, -2)
-            if (fps != FpsSetting.OPTIONS.first()) lp.marginStart = dp(8)
-            row.addView(button, lp)
+            if (i > 0) lp.marginStart = dp(8)
+            row.addView(chip, lp)
         }
-        panel.addView(row)
-        // 2 slider volume (permintaan pemilik 2026-12-28):
-        // musik (musik siang + ambience jangkrik/cuaca) sama
-        // sfx (hewan/UI/emote). 0 = bisu kategori itu, nilai
-        // kesimpen, langsung berlaku pas digeser.
-        panel.addView(volumeSliderRow(
-            label = "Volume musik",
-            initial = audio.musicVolume,
+        return row
+    }
+
+    private fun showSettingsPage(page: String?) {
+        settingsPage = page
+        val panel = settingsPanelRef
+        panel.removeAllViews()
+        debugStatusView = null
+        val scroll = ScrollView(this).apply { isFillViewport = false }
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        scroll.addView(content)
+        val maxPanelH = (resources.displayMetrics.heightPixels * 0.74f).toInt()
+        panel.addView(scroll, LinearLayout.LayoutParams(dp(292), maxPanelH))
+        if (page == null) {
+            content.addView(panelTitle("Pengaturan"))
+            val titles = listOf(
+                Triple("umum", "Umum",
+                    "FPS ${field.spriteFps} · musik ${audio.musicVolume}% · sfx ${audio.sfxVolume}%"),
+                Triple("efek", "Efek dan Grafis",
+                    "${field.fx.onCount} dari ${FxSettings.DEFS.size} nyala"),
+                Triple("cuaca", "Cuaca", field.weatherSummary()),
+                Triple("waktu", "Waktu", field.timeSummary()),
+                Triple("debug", "Debug Event",
+                    field.eventStatus().type?.let {
+                        "Lagi jalan: ${field.eventTypes.firstOrNull { e -> e.first == it }?.second}"
+                    } ?: "Ga ada event jalan")
+            )
+            for ((id, title, summary) in titles) {
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    background = pill(Color.argb(150, 226, 240, 222), dp(14).toFloat())
+                    setPadding(dp(14), dp(10), dp(14), dp(10))
+                    contentDescription = title
+                    setOnClickListener {
+                        audio.playSfx(AudioAssets.UI_CLICK)
+                        showSettingsPage(id)
+                    }
+                }
+                row.addView(TextView(this).apply {
+                    text = "$title  ›"
+                    textSize = 14.5f
+                    typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+                    setTextColor(Color.rgb(62, 92, 70))
+                })
+                row.addView(TextView(this).apply {
+                    text = summary
+                    textSize = 12f
+                    setTextColor(Color.rgb(96, 122, 102))
+                })
+                val lp = LinearLayout.LayoutParams(-1, -2)
+                lp.topMargin = dp(8)
+                content.addView(row, lp)
+            }
+            return
+        }
+        // Halaman judul: kembali + kontennya doang.
+        content.addView(TextView(this).apply {
+            text = "‹ Pengaturan"
+            textSize = 13.5f
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            setTextColor(Color.rgb(96, 122, 102))
+            setPadding(0, 0, 0, dp(6))
+            setOnClickListener {
+                audio.playSfx(AudioAssets.UI_CLICK)
+                showSettingsPage(null)
+            }
+        })
+        when (page) {
+            "umum" -> buildUmumPage(content)
+            "efek" -> buildEfekPage(content)
+            "cuaca" -> buildCuacaPage(content)
+            "waktu" -> buildWaktuPage(content)
+            "debug" -> buildDebugPage(content)
+        }
+    }
+
+    private fun buildUmumPage(content: LinearLayout) {
+        val prefs = prefsRef
+        content.addView(panelTitle("Umum"))
+        content.addView(panelLabel("FPS sprite"))
+        content.addView(chipRow(FpsSetting.OPTIONS.map {
+            "$it" to (it == field.spriteFps)
+        }) { i ->
+            val fps = FpsSetting.OPTIONS[i]
+            field.spriteFps = fps
+            prefs.edit().putInt(FpsSetting.PREF_KEY, fps).apply()
+            showSettingsPage("umum")
+        })
+        content.addView(volumeSliderRow(
+            label = "Volume musik", initial = audio.musicVolume,
             onChange = { value ->
                 audio.musicVolume = value
-                prefs.edit()
-                    .putInt(VolumeSetting.PREF_KEY_MUSIC, value).apply()
+                prefs.edit().putInt(VolumeSetting.PREF_KEY_MUSIC, value).apply()
                 audio.onVolumesChanged()
             }
         ))
-        panel.addView(volumeSliderRow(
-            label = "Volume sfx",
-            initial = audio.sfxVolume,
+        content.addView(volumeSliderRow(
+            label = "Volume sfx", initial = audio.sfxVolume,
             onChange = { value ->
                 audio.sfxVolume = value
-                prefs.edit()
-                    .putInt(VolumeSetting.PREF_KEY_SFX, value).apply()
+                prefs.edit().putInt(VolumeSetting.PREF_KEY_SFX, value).apply()
                 audio.onVolumesChanged()
             },
             onRelease = { audio.playSfx(AudioAssets.UI_CLICK) }
         ))
-        // Lisensi/kredit GPL: atribusi Pitterpat pindah dr pill
-        // pojok ladang ke sini (permintaan pemilik 2026-12-28).
-        // Ketuk entri ini buat teks lisensi penuh, sama kek
-        // pill kredit sebelumnya. Atribusi ga boleh ilang.
-        panel.addView(TextView(this).apply {
-            text = "Lisensi"
-            textSize = 12.5f
-            setTextColor(Color.rgb(96, 122, 102))
-            setPadding(0, dp(14), 0, dp(6))
-        })
-        panel.addView(TextView(this).apply {
+        content.addView(panelLabel("Lisensi", 14))
+        content.addView(TextView(this).apply {
             text = "Hewan dirender mesin asli Pitterpat oleh " +
                 "RephlexZero · GNU GPL v3\nMusik + sfx CC0, " +
                 "kredit di lisensi penuh\nKetuk buat liat lisensi penuh ›"
@@ -465,12 +596,241 @@ class MainActivity : Activity() {
             setTextColor(Color.rgb(62, 92, 70))
             background = pill(Color.argb(160, 226, 240, 222), dp(14).toFloat())
             setPadding(dp(12), dp(10), dp(12), dp(10))
-            maxWidth = dp(250)
             contentDescription = "Lisensi Pitterpat GNU GPL v3"
             setOnClickListener { showLicense() }
         })
-        refreshFpsButtons()
-        return panel
+    }
+
+    private fun saveFx() {
+        val f = field.fx
+        prefsRef.edit()
+            .putBoolean("fx_cloudShadow", f.cloudShadow)
+            .putBoolean("fx_rim", f.rim)
+            .putBoolean("fx_grade", f.grade)
+            .putBoolean("fx_squash", f.squash)
+            .putBoolean("fx_footprints", f.footprints)
+            .putBoolean("fx_reflection", f.reflection)
+            .apply()
+    }
+
+    private fun buildEfekPage(content: LinearLayout) {
+        content.addView(panelTitle("Efek dan Grafis"))
+        content.addView(panelLabel(
+            "Semua mati secara default. Partikel ambient selalu " +
+                "aktif otomatis nyesuain waktu, cuaca, musim, dan field."))
+        for ((id, name, desc) in FxSettings.DEFS) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(6), 0, dp(6))
+            }
+            val texts = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+            texts.addView(TextView(this).apply {
+                text = name; textSize = 13.5f
+                typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+                setTextColor(Color.rgb(62, 92, 70))
+            })
+            texts.addView(TextView(this).apply {
+                text = desc; textSize = 11.5f
+                setTextColor(Color.rgb(96, 122, 102))
+            })
+            row.addView(texts, LinearLayout.LayoutParams(0, -2, 1f))
+            row.addView(Switch(this).apply {
+                isChecked = field.fx.get(id)
+                contentDescription = name
+                setOnCheckedChangeListener { _, on ->
+                    field.setFx(field.fx.with(id, on)); saveFx()
+                }
+            })
+            content.addView(row)
+        }
+        content.addView(chipRow(listOf(
+            "Semua nyala" to (field.fx.onCount == FxSettings.DEFS.size),
+            "Semua mati" to (field.fx.onCount == 0)
+        )) { i ->
+            field.setFx(FxSettings.all(i == 0)); saveFx()
+            showSettingsPage("efek")
+        })
+    }
+
+    private fun buildCuacaPage(content: LinearLayout) {
+        content.addView(panelTitle("Cuaca"))
+        content.addView(panelLabel(
+            "Skrng: ${field.weatherSummary()}. Pilihan dikunci sampe Acak dipilih lg."))
+        val opts = WeatherLock.OPTIONS
+        // Dua baris chip biar muat panel.
+        for (chunk in opts.chunked(4)) {
+            val row = chipRow(chunk.map { (id, label) ->
+                label to (field.weatherLock == id)
+            }) { i ->
+                field.setWeatherLock(chunk[i].first)
+                showSettingsPage("cuaca")
+            }
+            val lp = LinearLayout.LayoutParams(-2, -2)
+            lp.topMargin = dp(8)
+            content.addView(row, lp)
+        }
+    }
+
+    private fun buildWaktuPage(content: LinearLayout) {
+        content.addView(panelTitle("Waktu"))
+        content.addView(panelLabel("Skrng: ${field.timeSummary()}"))
+        for (chunk in TimeLock.PRESETS.chunked(3)) {
+            val row = chipRow(chunk.map { (label, hour) ->
+                label to (field.timeLockHour != null &&
+                    kotlin.math.abs(field.timeLockHour!! - hour) < 0.01f)
+            }) { i ->
+                field.setTimeLock(chunk[i].second)
+                showSettingsPage("waktu")
+            }
+            val lp = LinearLayout.LayoutParams(-2, -2)
+            lp.topMargin = dp(8)
+            content.addView(row, lp)
+        }
+        val hourLabel = panelLabel(
+            "Jam: ${TimeLock.clockLabel(field.timeLockHour ?: field.currentHour())}", 14)
+        content.addView(hourLabel)
+        content.addView(SeekBar(this).apply {
+            max = 24 * 4
+            progress = ((field.timeLockHour ?: field.currentHour()) * 4).toInt()
+            val green = Color.rgb(125, 190, 140)
+            progressTintList = android.content.res.ColorStateList.valueOf(green)
+            thumbTintList = android.content.res.ColorStateList.valueOf(green)
+            contentDescription = "Slider jam"
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(bar: SeekBar?, v: Int, fromUser: Boolean) {
+                    if (fromUser) {
+                        field.setTimeLock(v / 4f)
+                        hourLabel.text = "Jam: ${TimeLock.clockLabel(v / 4f)} · " +
+                            TimeLock.phaseLabel(v / 4f)
+                    }
+                }
+                override fun onStartTrackingTouch(bar: SeekBar?) {}
+                override fun onStopTrackingTouch(bar: SeekBar?) { showSettingsPage("waktu") }
+            })
+        }, LinearLayout.LayoutParams(-1, -2))
+        val autoRow = chipRow(listOf(
+            "Jalan Otomatis" to (field.timeLockHour == null)
+        )) {
+            field.setTimeLock(null)
+            showSettingsPage("waktu")
+        }
+        val lp = LinearLayout.LayoutParams(-2, -2); lp.topMargin = dp(8)
+        content.addView(autoRow, lp)
+    }
+
+    private fun buildDebugPage(content: LinearLayout) {
+        content.addView(panelTitle("Debug Event"))
+        val status = panelLabel("", 8)
+        debugStatusView = status
+        content.addView(status)
+        debugHandler.removeCallbacks(debugPoll)
+        debugHandler.post(debugPoll)
+        for ((id, name) in field.eventTypes) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = pill(Color.argb(150, 226, 240, 222), dp(14).toFloat())
+                setPadding(dp(14), dp(10), dp(14), dp(10))
+                contentDescription = "Jalanin event $name"
+                setOnClickListener {
+                    audio.playSfx(AudioAssets.UI_CLICK)
+                    field.debugForceEvent(id)
+                    setSettingsPanelOpen(false)
+                }
+            }
+            row.addView(TextView(this).apply {
+                text = name; textSize = 14f
+                typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+                setTextColor(Color.rgb(62, 92, 70))
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+            row.addView(TextView(this).apply {
+                text = "${field.eventDuration(id).toInt()} dtk"; textSize = 12f
+                setTextColor(Color.rgb(96, 122, 102))
+            })
+            val lp = LinearLayout.LayoutParams(-1, -2); lp.topMargin = dp(8)
+            content.addView(row, lp)
+        }
+        val stopRow = chipRow(listOf("Hentikan event" to false)) {
+            field.debugStopEvent()
+            showSettingsPage("debug")
+        }
+        val lp = LinearLayout.LayoutParams(-2, -2); lp.topMargin = dp(12)
+        content.addView(stopRow, lp)
+    }
+
+    /** Dialog Field Tambahan: kartu preview tiap field katalog. */
+    private fun showFieldDialog() {
+        audio.playSfx(AudioAssets.UI_DIALOG_OPEN)
+        val scroll = ScrollView(this)
+        val list = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(8), dp(16), dp(16))
+        }
+        scroll.addView(list)
+        lateinit var dialog: AlertDialog
+        for (def in FieldCatalog.FIELDS) {
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = pill(Color.argb(245, 255, 251, 244), dp(16).toFloat())
+                setPadding(dp(12), dp(10), dp(12), dp(12))
+                contentDescription = "Pakai field ${def.name}"
+                setOnClickListener {
+                    audio.playSfx(AudioAssets.UI_CONFIRM)
+                    field.setField(def.id)
+                    prefsRef.edit().putString("field_id", def.id).apply()
+                    dialog.dismiss()
+                }
+            }
+            card.addView(FieldPreviewView(this, def.id),
+                LinearLayout.LayoutParams(-1, dp(110)))
+            card.addView(TextView(this).apply {
+                text = def.name + if (def.id == field.currentField) "  ·  Dipakai" else ""
+                textSize = 14.5f
+                typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+                setTextColor(Color.rgb(62, 92, 70))
+                setPadding(0, dp(8), 0, 0)
+            })
+            card.addView(TextView(this).apply {
+                text = def.desc; textSize = 12f
+                setTextColor(Color.rgb(96, 122, 102))
+            })
+            val lp = LinearLayout.LayoutParams(-1, -2); lp.topMargin = dp(12)
+            list.addView(card, lp)
+        }
+        dialog = AlertDialog.Builder(this)
+            .setTitle("Field Tambahan")
+            .setView(scroll)
+            .setNegativeButton("Tutup") { _, _ ->
+                audio.playSfx(AudioAssets.UI_DIALOG_CLOSE)
+            }
+            .create()
+        dialog.show()
+        // Dialog jg opt-out Force Dark (jendela terpisah dr root).
+        if (android.os.Build.VERSION.SDK_INT >= 29) {
+            dialog.window?.decorView?.isForceDarkAllowed = false
+        }
+    }
+
+    /** Preview field: painter yg sama dgn backdrop live. */
+    private class FieldPreviewView(
+        context: android.content.Context, private val fieldId: String
+    ) : View(context) {
+        override fun onDraw(canvas: android.graphics.Canvas) {
+            val density = resources.displayMetrics.density
+            val wDp = width / density; val hDp = height / density
+            canvas.save()
+            val clip = android.graphics.Path()
+            clip.addRoundRect(
+                android.graphics.RectF(0f, 0f, width.toFloat(), height.toFloat()),
+                14f * density, 14f * density, android.graphics.Path.Direction.CW)
+            canvas.clipPath(clip)
+            canvas.scale(density, density)
+            FieldPaint.paint(canvas, wDp, hDp, fieldId, null, density)
+            canvas.restore()
+        }
     }
 
     /**
@@ -548,17 +908,81 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun hideSystemBars() {
-        window.insetsController?.let { c ->
-            c.hide(WindowInsets.Type.systemBars())
-            c.systemBarsBehavior =
-                WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+    /**
+     * Status bar + indikator gesture dimunculin transparan
+     * edge-to-edge (perintah pemilik): field gambar sampe ke
+     * belakang bar, ikon status keliatan di atas field.
+     * Kontrol inset aman lewat WindowInsets: tombol/panel/
+     * dialog digeser sejauh inset, field tetep full.
+     */
+    private fun setupTransparentBars(root: FrameLayout) {
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            window.setDecorFitsSystemWindows(false)
+        }
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.TRANSPARENT
+        if (android.os.Build.VERSION.SDK_INT >= 29) {
+            window.isStatusBarContrastEnforced = false
+            window.isNavigationBarContrastEnforced = false
+        }
+        // Ikon status gelap: field kebanyakan terang pastel
+        // (rumput/bunga/pantai/salju/danau). Kota Berkabut +
+        // malam field gelap, ikon gelap kurang kontras di
+        // sana; trade-off dipilih mayoritas field terang,
+        // bar tetep transparan tanpa scrim.
+        window.insetsController?.setSystemBarsAppearance(
+            WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
+            WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+        )
+        root.setOnApplyWindowInsetsListener { _, insets ->
+            val bars = insets.getInsets(
+                WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars()
+            )
+            insetTop = bars.top; insetBottom = bars.bottom
+            applyControlInsets()
+            insets
+        }
+        root.requestApplyInsets()
+    }
+
+    private fun applyControlInsets() {
+        if (!::gearButton.isInitialized) return
+        (gearButton.layoutParams as FrameLayout.LayoutParams).apply {
+            topMargin = insetTop + dp(10); gearButton.layoutParams = this
+        }
+        (fieldButton.layoutParams as FrameLayout.LayoutParams).apply {
+            topMargin = insetTop + dp(54); fieldButton.layoutParams = this
+        }
+        (settingsPanel.layoutParams as FrameLayout.LayoutParams).apply {
+            topMargin = insetTop + dp(10)
+            bottomMargin = insetBottom + dp(10)
+            settingsPanel.layoutParams = this
+        }
+        (petDialog.layoutParams as FrameLayout.LayoutParams).apply {
+            bottomMargin = insetBottom + dp(22); petDialog.layoutParams = this
+        }
+        // Info screen: tombol kembali + panel nama inset aman
+        // dr status bar/gesture bar, sprite tetep full.
+        if (::infoRoot.isInitialized) {
+            for (i in 0 until infoRoot.childCount) {
+                val child = infoRoot.getChildAt(i)
+                val lp = child.layoutParams as? FrameLayout.LayoutParams ?: continue
+                when (child.contentDescription?.toString()) {
+                    "Kembali ke ladang" -> {
+                        lp.topMargin = insetTop + dp(14); child.layoutParams = lp
+                    }
+                    "Panel info pet" -> {
+                        lp.bottomMargin = insetBottom + dp(22); child.layoutParams = lp
+                    }
+                }
+            }
         }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) hideSystemBars()
     }
 
     override fun onResume() {
